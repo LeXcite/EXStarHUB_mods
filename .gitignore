@@ -1,0 +1,38 @@
+# build output
+build/
+
+# local working artifacts (baselines, release-notes drafts, history backups)
+artifacts/
+
+# private reverse-engineering notes (local folder, never published;
+# real folder name lives in .git/info/exclude, not in this tracked file)
+.private-notes/
+
+# release executables: binaries ship via GitHub Releases; the repo keeps
+# only the install guide from release\
+release/*.exe
+
+# session reports and user screenshots (personal content, keep local)
+MORNING_REPORT.md
+OVERNIGHT_REPORT.md
+Screenshot_*.png
+Artboard 1.jpg
+
+# compiler/linker artifacts
+*.obj
+*.exp
+*.lib
+*.pdb
+
+# Python helpers under tools/
+__pycache__/
+*.pyc
+
+# IDE
+.vs/
+.vscode/
+*.user
+
+# OS
+Thumbs.db
+Desktop.ini

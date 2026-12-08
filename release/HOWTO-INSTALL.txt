@@ -1,0 +1,248 @@
+EXStar Hub mods (Mod Manager)
+=============================
+
+Download the single file ExStarModManager_<version>.exe from Releases:
+https://github.com/LeXcite/EXStarHUB_mods/releases
+(one file, no install, x64; the host and every module are inside it, so
+there is nothing else to download; it asks for admin rights once, through
+the built-in Windows UAC prompt).
+
+The file is not code-signed, so SmartScreen may warn on the first run:
+<More info> then <Run anyway>.
+
+The application version shown in the manager is the vendor product number
+(e.g. 2.1.0-10) from the uninstall registry key; the file stamp of
+EXStar Hub.exe is frozen by the vendor, so the manager shows both.
+
+Mods (each has its own switch)
+------------------------------
+
+  Marker Quality   - a tracking marker's disc shows how well the scanner
+                     observed it (red = seen, yellow = decent, green =
+                     reliable), and its outline turns blue while the
+                     marker is inside the scanner's view - the stock red
+                     flash is gone, so quality stays readable while you
+                     are still scanning the marker
+  Popup Dim        - the heavy grey veil behind popups becomes light
+                     and translucent, the busy-overlay background
+                     becomes frosted glass
+  Wallpaper        - your own picture as the application background
+  GPU Gate         - a computer with an integrated GPU (e.g. Radeon
+                     780M) passes the startup GPU check instead of
+                     refusing to start the scan software
+  Selective Mesh   - close the eye icon of one scan in the project list
+                     and that scan is left out of the common mesh
+                     (<Mesh Model>); its data stays in the project.
+                     The product has no other way to exclude a single
+                     scan, so the eye is the whole interface here.
+
+Install
+-------
+1. Close EXStar Hub.
+2. Run ExStarModManager_<version>.exe (admin rights are required -
+   normal Windows elevation).
+3. Check the green line shows the app folder correctly
+   (default C:\Program Files\Shining3d\EXStar Hub, override with
+   <Browse>).
+4. Flip ON the switches of the modules you want. Done.
+5. Start EXStar Hub.
+
+A module that also has to work inside the scan service (Marker Quality
+watches the frames there) is armed there by the same switch: the manager
+recomputes the injection list in modules.ini on every install and
+remove, so one switch is the whole truth and a switch OFF leaves nothing
+of that module in any process.
+
+If the window is too big or too small for the screen, restart the
+manager with:  ExStarModManager_<version>.exe --zoom 1.5   (1.0 .. 4.0).
+The window auto-scales at every start; --zoom forces the factor.
+
+Tunables (per module card, apply after restart)
+-----------------------------------------------
+- Popup Dim: <dim> slider - how opaque the veil behind popups stays
+  (0 = fully transparent).
+- Marker Quality: preset row <Coarse / Medium / Fine / Ultra> -
+  how precisely markers must be observed to turn green. The in-view
+  outline is tuned in modules\marker_quality.ini only: inframe = 0 turns
+  it off (markers look stock, the colors keep working), inframe_r /
+  inframe_g / inframe_b pick its color, inframe_where = disc moves the
+  cue onto the disc itself, inframe_create = 0 stops the module giving a
+  marker an outline channel of its own when the scene has none (then the
+  cue simply stays off), and hide_red = 0 leaves the stock red on a
+  marker that is in view but has no quality data yet.
+- Wallpaper: <Choose file...> - any jpg/png/bmp, converted to a
+  1920x1080 JPEG fitted to the vendor slot; <Reset> - back to the
+  stock background.
+- Selective Mesh: nothing to set. Each scan's switch is the eye icon in
+  the project list. Exclusions are kept in
+  C:\Users\Public\Shining3d\EXStar Hub\selective-mesh.ini while that run
+  of the hub lives, because the mesh is built in another process, and
+  every exclusion is dropped when the hub starts - a fresh hub means
+  open eyes. If the eyes of a merge are ALL closed, the module ignores
+  the exclusions and merges every scan, because the vendor dead-ends an
+  empty selection (Processing stops near 80 %).
+
+Scanner page
+------------
+The Scanner tab shows the connected scanner live: link quality over USB
+or Wi-Fi, temperatures, battery, fan speed, access-point channel and a
+session activity journal. Polling is strictly read-only and the scanner
+stays fully usable while the page is open.
+
+Since 2.1.0 two controls on the page are live. The Silent Fan card is a
+module, not a control panel: one switch and what the poll measured, nothing
+to type. ON rescales the vendor's own fan control law down to a quiet idle
+duty and arms that in the running app - one instruction word of the law is
+redirected into a small block that rewrites the duty the law has just
+computed. The vendor stays the only writer of the fan node and the curve
+keeps its shape: never louder than the vendor at any temperature, and the
+same 100 % where the stock law asks for 100 %. OFF is the stock machine: the
+hold is dropped and the factory bytes go back on flash. A scanner whose app
+is patched re-arms itself at boot with no PC on the cable, and the card says
+which of the two will arm it after a reboot.
+
+What the card reports is rpm, the duty that actually holds it, whoever
+physically owns the node, and two staircases on one plot - the stock law and
+ours - so what the quiet costs is visible. It says "patched, not armed" when
+that is the state, and FANBLOCKED when a high duty produces no rotation.
+
+The Network card offers "AP restart" and "Channels 36-48" (make the access
+point visible to locally sold phones). Each control asks for confirmation
+first, runs exactly the documented command-line verb, and only one action
+runs at a time. There is no AP on/off switch on purpose - switching the
+access point off over the access point would cut the very connection the
+click travels on.
+
+What a reboot gives back depends on what was armed: a duty held in RAM, and
+the older loop that lives in /tmp, are gone with it; a patched app_tx2 and a
+boot promise stay until the switch - or --scanner-fan unpatch / persist-off -
+takes them back, and the card names the state it is in rather than letting
+one word cover both.
+
+Uninstall
+---------
+Press <Restore stock> (or delete by hand): winmm.dll (the proxy),
+winmm_real.dll, ExStarRec.dll, modules.ini and the modules\ folder in
+the app directory. What the manager placed is recorded in
+exstar_mods.state; the *Restore stock* button removes exactly that.
+A single module can also be turned off: its switch to OFF + restart.
+
+Command line (same as the GUI, no UI)
+-------------------------------------
+  ExStarModManager_<version>.exe --list
+  ExStarModManager_<version>.exe --install --modules id1,id2 [--app "C:\...\EXStar Hub"]
+  ExStarModManager_<version>.exe --remove  --modules id1,id2
+  ExStarModManager_<version>.exe --restore
+Module ids: marker_quality, popup_dim, wallpaper, gpu_gate,
+selective_mesh.
+
+  Scanner tools (talk to the device over Wi-Fi or USB, need the
+  optional "OpenSSH Client" feature; the Scanner page drives exactly
+  these):
+  ExStarModManager_<version>.exe --scanner-fan status|apply|stop|duty|learn|restore|probe|install|uninstall|purge|patch|patch-status|unpatch|live|arm|disarm|rearm|persist-on|persist-off|persist-status
+      [--fan-curve pid|auto|fixed|off|manual] [--fan-start 44] [--fan-full 47]
+      [--fan-min 72] [--fan-kick 200] [--scanner-ip 192.168.40.3]
+      duty [--fan-duty 35] moves what a running loop holds, inside one poll,
+      through the same ramp; --fan-curve pid on it gives the curve back
+      learn measures the fitted fan (stop, sweep, cold-start candidates until
+      one always starts) and keeps the result in /tmp/exstar_fan.cal
+      install puts the same loop on flash so the scanner boots with it
+      (/userdata/exstar/fan + /etc/init.d/S06exstar-fan); the loop runs its
+      own self-test on the device first and is NOT armed unless it passes, so
+      a failure leaves the vendor in charge at boot as well as now. The fan
+      runs at full speed for that test, about half a minute.
+      uninstall takes it off boot and keeps /userdata/exstar/fan - settings,
+      log and the calibration measured on this scanner; purge is the only
+      verb that removes the calibration
+      status reports that in two states, not one: "persistent: yes, active"
+      (ours at boot and holding the fan now), "yes, not running" (armed, and
+      `stop` or a vendor hold has the fan), "no (RAM only)" (a reboot gives
+      the fan back). The Scanner page's fan card carries the same line.
+   The control-law verbs - what the Silent Fan card's switch runs (these
+   replace the vendor's fan curve INSIDE the vendor's own program; the
+   shell-loop family above predates them and stays valid):
+       patch swaps /shining3d/app_tx2 for the same bytes with one word of
+       the control law redirected into a gap in the same binary. The factory
+       program is kept as app_tx2.orig and both shapes are sha-checked
+       before and after; a binary this build does not know is refused.
+       live writes the same word into the app_tx2 that is RUNNING now: a
+       file swap cannot reach a process whose code was mapped before it,
+       and this vendor restarts app_tx2 only by rebooting the scanner.
+       arm holds the fan at an idle duty (--fan-duty, 18..40, measured
+       default 25): ours only rescales the duty the vendor's law just
+       computed, eases +16/-8 % a tick, and asks the same 100 % at 45 C,
+       so the machine is never quieter under heat than the vendor's own.
+       disarm drops the hold within one tick; a reboot always disarms.
+       rearm puts the hold back after a boot and never writes code.
+       persist-on/persist-off promise the scanner's next boot to arm it
+       (or take the promise back), persist-status reads the promise.
+       persist-on is what makes the promise real: it installs the boot
+       launcher at /etc/init.d/S06exstar-fan (the same file the loop
+       uses, so only one of them can own the fan), stages the helper and
+       writes the intent LAST - the intent is the only thing a boot acts
+       on, so it never exists without the two things that carry it. It
+       refuses to overwrite a boot script this project did not write.
+       A boot that finds BOTH payloads starts neither and says so in one
+       line: two owners of one fan is not something it will guess about.
+       unpatch restores the factory bytes, the running code and clears
+       memory and both intents - the stock machine, byte for byte.
+       The card's ON is exactly: stop && patch && live && arm &&
+       persist-on; OFF is disarm && unpatch.
+  ExStarModManager_<version>.exe --scanner-wifi status|restart|fix|rollback
+      [--scanner-ip 192.168.40.3]
+
+How to see that a module did something
+--------------------------------------
+Every module writes one line to
+%LOCALAPPDATA%\ExStarHubMods\mod.log when it attaches (with the
+Diagnostics switch ON - see below - or [host] log = 1 in modules.ini),
+for example
+"selective_mesh v1.8.0 armed in pid=27920 exe=EXStar Hub.exe". Selective
+Mesh also logs each eye it sees toggled ("eye <uuid> -> HIDDEN") and
+each merge decision ("gate uuid=... -> include|SKIP"), so a scan that
+was left out is explained there. Marker Quality says what it did to the
+markers there as well: "mq: outline: made on the marker's own StateSet -
+channel ... armed with OVERRIDE_VALUES" when the marker had no outline
+channel of its own and the module gave it one, "mq: outline: the vendor's
+ring color comes from ..." naming where the stock ring really lives, or "mq:
+outline: a marker carries its own frontExternalColor, which this module does
+not own" if the entry belongs to the vendor - then the ring is left to the
+vendor and the cue stays off instead of painting over it. There is also an
+"mq: in-view cue armed where=..." line, and a periodic heartbeat with
+counters (outline=, restored=, made=, noChannel=, qdisc=, blank=), so "there
+is no blue outline" is answered from the log instead of by guessing.
+
+Logging for a problem report
+----------------------------
+Extended logging is off by default. Settings > Diagnostics has one
+switch for it: ON writes [host] log in modules.ini and verbose in every
+installed module's ini, OFF writes 0 back, so nothing has to be edited
+by hand. It applies when EXStar Hub restarts - the manager only says
+so, it never closes the hub for you.
+
+<Save report> writes one text file to the Desktop and selects it in
+Explorer: manager, host and vendor versions, the Windows build, the
+machine name, modules.ini, every installed module's ini, the tail of
+mod.log and of the manager's own journal. It holds no scan data, no
+project names and no account information. That file is what a problem
+report should carry; the address of the project page is at its end.
+
+With the switch ON and the hub restarted, the lines above appear in
+mod.log; with it OFF and the hub restarted, the file stops growing.
+
+Nothing here modifies vendor files
+----------------------------------
+Every change is applied on the next start of EXStar Hub and lives only
+in process memory. No project data, no user data is read or copied, and
+the log files stay on this computer. Deleting a few files (or the
+*Restore stock* button) reverts everything.
+
+One thing to expect: a vendor update replaces the application folder,
+and with it our files (winmm.dll, winmm_real.dll, ExStarRec.dll, the
+modules folder and the two .ini files). Nothing breaks - the application
+just runs as stock until you run ExStarModManager again and flip the
+same switches back on. Do it after every update; your tuning is in
+modules\<module>.ini, so a copy of that small folder is enough to get
+the same settings back.
+
+Repository: https://github.com/LeXcite/EXStarHUB_mods

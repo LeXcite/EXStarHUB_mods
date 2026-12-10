@@ -68,7 +68,7 @@
  * as well - taskkill without /T does not touch it when the hub dies */
 #define SCAN_EXE_NAME    L"scanservice.exe"
 #define SCAN_EXE_A       "scanservice.exe"
-#define MANAGER_VERSION  L"0.9.9"   /* keep in sync with $version in build.ps1 */
+#define MANAGER_VERSION  L"0.10.0"   /* keep in sync with $version in build.ps1 */
 #define PROXY_MARKER     L"ExStarMod.winmm.dll"   /* OriginalFilename of our proxy */
 /* The folder the interface opens with. A test build may point it at a copy
  * of the install tree (/DDEFAULT_APP_DIR=\"...\"), which is how the Settings
@@ -187,8 +187,14 @@ static const ModDef g_mods[MAX_MODS] = {
       L"its data",
       L"MOD_SELECTIVE_MESH", L"MOD_SELECTIVE_MESH_INI",
       NULL, 0, NULL, 0, NULL, TRUE, FALSE, 0 },
+    { "multi_resolution", L"Multi Resolution", "0.3.0",
+      L"per-scan resolution in one solution - the import tolerance "
+      L"check and the multi-scan slider lock are relaxed in memory, "
+      L"files untouched",
+      L"MOD_MULTI_RESOLUTION", L"MOD_MULTI_RESOLUTION_INI",
+      NULL, 0, NULL, 0, NULL, TRUE },
 };
-static const int g_modCount = 5;
+static const int g_modCount = 6;
 
 /* modules shipped by older manager builds and no longer bundled; their
  * files and modules.ini sections are removed on the next install so a

@@ -18,7 +18,7 @@ gate. Nothing else on the device is patched, and no vendor file is deleted:
 > to their owner. Use at your own risk; intended for interoperability
 > research and personal customization.
 
-**Current version: 0.9.9** - `ExStarModManager_0.9.9.exe`, one file, no
+**Current version: 0.10.0** - `ExStarModManager_0.10.0.exe`, one file, no
 installer: [Releases](https://github.com/LeXcite/EXStarHUB_mods/releases).
 Install guide: [`release/HOWTO-INSTALL.txt`](release/HOWTO-INSTALL.txt).
 `1.0.0` follows once the owner has manually verified the full set on a real

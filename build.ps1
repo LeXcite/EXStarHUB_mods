@@ -61,12 +61,17 @@ $mhObj   = @(
 # deployable modules: add one line per new module here
 $modules = @(
     'modules\marker_probe\marker_probe.c',   # dev diagnostic, never embedded
+    'modules\resolution_probe\resolution_probe.c', # dev diagnostic, never embedded
     'modules\ui_probe\ui_probe.c',           # dev diagnostic, never embedded
     'modules\marker_quality\marker_quality.c',
     'modules\popup_dim\popup_dim.c',
     'modules\wallpaper\wallpaper.c',
     'modules\gpu_gate\gpu_gate.c',
-    'modules\selective_mesh\selective_mesh.c'
+    'modules\selective_mesh\selective_mesh.c',
+    'modules\multi_resolution\multi_resolution.c',
+    # staged for manager embedding after owner approval; deploy via
+    # modules\ copy for now (see module README, "Packaging")
+    'modules\resolution_label\resolution_label.c'
 )
 # example modules (built for verification, never deployed)
 $examples = @('examples\template\template.c')
@@ -78,9 +83,10 @@ $managerMods = @(
     @{ id = 'wallpaper';      ini = 'modules\wallpaper\wallpaper.ini' }
     @{ id = 'gpu_gate';       ini = 'modules\gpu_gate\gpu_gate.ini' }
     @{ id = 'selective_mesh'; ini = 'modules\selective_mesh\selective_mesh.ini' }
+    @{ id = 'multi_resolution'; ini = 'modules\multi_resolution\multi_resolution.ini' }
 )
 
-$version = '0.9.9'   # product version; release exe is copied as ExStarModManager_<version>.exe
+$version = '0.10.0'   # product version; release exe is copied as ExStarModManager_<version>.exe
 
 function New-VersionRes($path, $desc, $origName) {
     $vq = ($version -split '\.').Trim()

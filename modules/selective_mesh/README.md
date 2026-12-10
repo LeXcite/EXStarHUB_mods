@@ -95,6 +95,20 @@ as before. 1.7.1 dropped the precondition that made 1.7.0 refuse to act;
 proven outside the product by `tools\merge_list_lab.c` against the shipped
 Qt.*
 
+**Excluding a scan no longer slides the others out of alignment (since
+1.9.0).** The vendor's senders append a scan's rotation/translation on both
+sides of the "generate a cloud" decision, but its mesh only on the "in"
+side - and the consumer pairs rotation[i]/translation[i] with mesh[i] by
+index. One excluded scan therefore used to shift every later pair: the
+scans after the hidden one landed in the common mesh at their pre-
+alignment poses (the same latent bug hits a scan whose own cloud flag is
+off). With `mesh_fix = 1` (default) every merge payload is compacted to
+the scans it says are in, using the payload's own flag list - consumer-
+side, in memory only, with every count cross-checked before anything is
+touched, and anything unprovable leaves the merge exactly stock. The
+sender's data and the project files are never written; the stock-open
+guarantee holds by construction.
+
 ## How it works
 
 The whole product asks one exported question to decide whether a scan's
@@ -211,6 +225,7 @@ Neither `scene_*` switch changes what ends up in the merged mesh - that is
 | `eyewatch` | `1` | watch the project-list eye icons - without it the module cannot know what you hid |
 | `eye_gate` | `1` | the eyes decide participation: a hidden scan is left out of the next common mesh; `0` = watch and log only |
 | `all_hidden` | `1` | if this module would hide *every* scan of a merge, ignore the exclusions for that run instead of letting the vendor stall on an empty input (the eye icons are left as they are) |
+| `mesh_fix` | `1` | keep the merge payload's rot/tran lists aligned with its mesh list when a scan is left out (consumer-side compaction, memory only, fails open to the vendor's own pairing) |
 | `eye_reapply` | `0` | re-assert hidden eyes (toggle show+hide) after the scene's environment switch; **on, this can hang the hub** (metacall during the switch, evidence 2026-11-26) - off by default since 1.6.1 |
 | `gate_exes` | `EXStar Hub.exe,scanservice.exe,Sn3DprocessManager.exe` | processes allowed to hook the merge gate; every other host keeps an inert module |
 | `eyewatch_exes` | `EXStar Hub.exe` | processes allowed to watch the eye icons (the QML UI) |

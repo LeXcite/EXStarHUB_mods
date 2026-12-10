@@ -53,7 +53,13 @@
  *   - refuses to build an empty merge: if the exclusions would leave no
  *     scan at all, this module's own answers are ignored for that run,
  *     because the vendor's post-process never finishes an empty meshList
- *     (all-hidden guard; docs/research/merge-common-mesh.md section 20).
+ *     (all-hidden guard; docs/research/merge-common-mesh.md section 20);
+ *   - re-aligns the merge payload when a scan is left out: the senders
+ *     append rot/tran on BOTH sides of the cloud-flag branch but the
+ *     mesh/uuid/markers only on the "in" side, and the consumer pairs
+ *     rot[i]/tran[i] with mesh[i] by index - so one exclusion used to
+ *     slide every later scan out of alignment (mesh alignment fix,
+ *     docs/research/merge-common-mesh.md section 22).
  *
  * The state lives exactly as long as a run of EXStar Hub: its sections are
  * dropped when the hub starts, so a fresh hub means open eyes and no
@@ -73,6 +79,9 @@
  *   moc data inside the QML plugin     ProjectListControllerE7
  *                                        ::setNodeVisible              (eye)
  *   sn3d.digit.scenecontrol.dll        command-name strings      (scene watch)
+ *   PostProcess.dll                    QDebug literal of the full
+ *                                        receiveProjectsData name,
+ *                                        mapped through .pdata     (mesh fix)
  *   Any name the vendor renamed in some future build makes the module
  *   log that once and stay out of the way.
  *
@@ -261,6 +270,26 @@
  *          [uuid] exclusions only, written on a click, cleared when the
  *          hub starts (the vendor resets the tree itself on re-open).
  *          Switches `eyewatch`/`eye_gate`/`all_hidden` unchanged.
+ *   1.9.0  the alignment fix.  Hiding one scan's eye used to leave the
+ *          scans AFTER it in the final common mesh at their pre-
+ *          alignment poses: the senders append rot/tran on both sides
+ *          of the cloud-flag branch but the mesh/uuid/markers only on
+ *          the "in" side, and the consumer pairs rot[i]/tran[i] with
+ *          mesh[i] by index, so one exclusion slides every later
+ *          transform.  On every merge the payload's own
+ *          isGenerateCloudFlagList mask now compacts rotList/tranList
+ *          in place, consumer-side, in a hook on
+ *          LaserMeshGenerateController::receiveProjectsData.  The
+ *          function is neither exported nor a moc slot; it is anchored
+ *          on the QDebug literal that carries its full name and mapped
+ *          to the function entry through the image's .pdata unwind
+ *          directory (all xrefs must agree on one entry - anything
+ *          else fails open).  The payload is read as data, every count
+ *          is cross-checked before anything is touched, and the
+ *          excluded d-pointers are left for the process to reclaim -
+ *          bounded, documented, no double free.  Switch `mesh_fix`,
+ *          on by default.  Evidence: docs/research/
+ *          merge-common-mesh.md section 22.
  */
 
 #include <windows.h>
@@ -275,7 +304,7 @@
 #include "qt_read.h"
 #include "merge_list.h"      /* the merge loop's own scan list, as data */
 
-#define MOD_VERSION   "1.8.0"
+#define MOD_VERSION   "1.9.0"
 
 /* one log call, one tag: MOD_LOG(fmt, ...) ==
  * g_host->log("selective_mesh: " fmt, ...) - the literals concatenate */
@@ -294,6 +323,10 @@ static int logBudget(volatile LONG *left)
 /* The eye state of the current run, one [uuid] section per hidden scan.
  * Written by the hub, read by every process that builds a mesh. */
 #define SEL_FILE  L"C:\\Users\\Public\\Shining3d\\EXStar Hub\\selective-mesh.ini"
+
+/* the processes that run the merge - the gate hook and the consumer-side
+ * alignment fix (v1.9.0) both only ever go into these */
+#define GATE_EXES "EXStar Hub.exe,scanservice.exe,Sn3DprocessManager.exe"
 
 #define PATH_CAP  512                    /* wchar key/path buffers       */
 
@@ -738,8 +771,7 @@ static void tryInstall(void)
 
     if (g_installed || g_broken)
         return;
-    if (!exeAllowed("gate_exes",
-                    "EXStar Hub.exe,scanservice.exe,Sn3DprocessManager.exe")) {
+    if (!exeAllowed("gate_exes", GATE_EXES)) {
         MOD_LOG("%s is not in gate_exes - module stays "
                     "inert here (no hooks, no files)", g_exeName);
         InterlockedExchange(&g_broken, 1);
@@ -1331,10 +1363,10 @@ static void eyeRecord(const unsigned char *u, int visible)
 /* Hiding every eye used to be a dead end: the gate answered "no" for */
 /* every scan, so the vendor's merge send built an empty meshList and */
 /* PostProcess!LaserMeshGenerateController::receiveProjectsData       */
-/* (RVA 0xFF850) took its "count != 0" early-out and never reported   */
-/* the step done.  The Processing bar stopped around 80 %, the page   */
-/* stayed modal, and only closing the hub cleared it: nothing lost,   */
-/* nothing made either (live 2026-11-26,                              */
+/* (PostProcess.dll+0x100290) took its empty-list early-out path      */
+/* never reported the step done.  The Processing bar stopped around   */
+/* 80 %, the page stayed modal, and only closing the hub cleared it:  */
+/* nothing lost, nothing made either (live 2026-11-26,                */
 /* docs/research/merge-common-mesh.md section 20).                    */
 /*                                                                    */
 /* So the module reads "not one scan visible" as "no selection was    */
@@ -2886,6 +2918,489 @@ static int sceneTry(void)
                     "viewport stays stock");
     return 1;
 }
+
+/* ------------------------------------------------------------------ */
+/* Mesh alignment fix (v1.9.0)                                         */
+/*                                                                     */
+/* The bug: the two merge senders in Sn3DMultiProjects.dll append the   */
+/* scan's rot and tran on BOTH sides of the isGenerateCloud branch,    */
+/* but the mesh, the uuid and the markers only on the "yes" side,      */
+/* while the per-scan flag list gets one bit per scan either way.  The */
+/* consumer - LaserMeshGenerateController::receiveProjectsData in      */
+/* PostProcess.dll - pairs rot[i]/tran[i] with mesh[i] by index, so    */
+/* one excluded scan slides every later pair out of alignment and the  */
+/* common mesh lands the wrong scans at their pre-alignment poses.     */
+/* Evidence: docs/research/merge-common-mesh.md section 22.            */
+/*                                                                     */
+/* The fix is consumer-side and uses the payload's own mask: on every  */
+/* merge, rotList and tranList are compacted in place to the scans the */
+/* payload says are in (isGenerateCloudFlagList), so rot[i]/tran[i]    */
+/* meet mesh[i] again.  The sender's data, the project files and the   */
+/* on-disk layout are untouched - the stock-open guarantee holds by    */
+/* construction - and the mask, the uuids, the meshes and the paths    */
+/* were appended only for the scans that are in, so they are not       */
+/* touched.                                                            */
+/*                                                                     */
+/* Anchoring: receiveProjectsData is neither exported nor a moc slot;  */
+/* the only handle on it is the QDebug literal carrying its full       */
+/* name.  procAnchor() finds that string, collects every rip-relative  */
+/* lea that materialises it, and maps each xref to the function entry  */
+/* that contains it through the image's .pdata (exception) directory.  */
+/* All xrefs must agree on ONE entry; no .pdata, no xrefs, an xref no  */
+/* entry claims, or two entries and the module logs once and stays     */
+/* out - no RVAs, no signature, the name string is the only vendor     */
+/* fact this needs.                                                    */
+/*                                                                     */
+/* Safety: the payload is read as data (qmapFind plus the container    */
+/* shapes below, all measured from the vendor's own code), every count */
+/* is cross-checked against the others before anything is touched, the */
+/* whole read runs under SEH, and any mismatch leaves the command      */
+/* exactly as it arrived - the vendor's own pairing, the vendor's own  */
+/* result.  The hook fires once per merge, never on a hot path.  The   */
+/* k excluded d-pointers are never released by the payload's own       */
+/* teardown, which still walks [begin,end): a bounded leak per         */
+/* excluded scan per merge, the price of not copying the lists, and    */
+/* the reason no double free is possible.                              */
+/* ------------------------------------------------------------------ */
+
+/* the QDebug literal that carries the consumer's full name (unique in
+ * the image; verified on 2.1.0-10) */
+#define MESH_ANCHOR \
+    "Sn3DPostProcess::LaserMeshGenerateController::receiveProjectsData"
+#define MESH_MASK_KEY "isGenerateCloudFlagList"
+/* scans in one merge: the repro project had 3, this is generous */
+#define MESH_MAX_N 4096u
+
+static int                 g_meshFix = 1;   /* `mesh_fix` switch        */
+static volatile LONG       g_meshDone;      /* PostProcess resolved     */
+static void               *g_meshOrig;      /* trampoline from host->hook */
+static volatile LONG       g_meshUntouchedLeft = 40;  /* per-merge why-not log */
+static volatile LONG       g_meshCompactedLeft = 40;  /* per-merge done log   */
+
+typedef unsigned int (__fastcall *FnRecvProjects)(void *self, void *map);
+
+/* The data block a list-carrying QVariant holds.  A QVariant is
+ * { union data @0x00; uint type:30 | is_shared:1 | is_null:1 @0x08 };
+ * a heap-stored value - is_shared, which every list value in this
+ * payload is, the rot/tran metatype alone being 0x18 bytes and the
+ * flag list 0x20 - puts a PrivateShared { void *ptr @0x00;
+ * QAtomicInt ref @0x08 } in the union, and the block is ptr: exactly
+ * the pointer QVariant::constData() hands the vendor's own copy
+ * constructors (research section 22).  An inline value (the union
+ * itself the block, as qlistRead measures for name lists) is accepted
+ * too.  A null variant, an implausible pointer or a fault yields 0 -
+ * never a guess. */
+static int meshQvBlock(const void *qv, void **blkOut)
+{
+    void *u, *b;
+    unsigned tw;
+
+    if (blkOut)
+        *blkOut = NULL;
+    if (!qvTag5(qv, NULL))
+        return 0;
+    __try {
+        tw = *(const unsigned *)((const char *)qv + 0x08);
+        if (tw & 0x80000000u)                  /* is_null */
+            return 0;
+        u = *(void *const *)qv;                /* the data union */
+        if (tw & 0x40000000u) {                /* is_shared */
+            if (!plausiblePtr(u))
+                return 0;
+            b = *(void *const *)u;             /* PrivateShared::ptr */
+        } else {
+            b = u;                             /* inline */
+        }
+        if (!plausiblePtr(b))
+            return 0;
+        if (blkOut)
+            *blkOut = b;
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+/* one {begin,end,cap} value of a list-carrying QVariant, as data: the
+ * block meshQvBlock() found, which must already be ordered
+ * begin <= end <= cap - an ordering violation means "not this shape",
+ * never a guess.  The element size is the caller's business. */
+static int meshVecRead(const void *qv, unsigned long long **vOut)
+{
+    unsigned long long *v;
+    void *blk = NULL;
+
+    if (vOut)
+        *vOut = NULL;
+    if (!meshQvBlock(qv, &blk))
+        return 0;
+    v = (unsigned long long *)blk;
+    __try {
+        if (v[0] > v[1] || v[1] > v[2])
+            return 0;
+        if (vOut)
+            *vOut = v;
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+/* the payload's flag list - the vendor's 0x20-byte bit-list struct:
+ * [0] is the bit block (32-bit words), [3] is the size in bits.  Both
+ * words are what the vendor's own push code writes and what its own
+ * extraction reads (research section 22); bit i lives at word i>>5,
+ * position i&31.  The block comes from meshQvBlock() - a 0x20-byte
+ * value cannot live in the QVariant's 8-byte union, so like every list
+ * here it is heap-stored and reached through the PrivateShared. */
+static int meshMaskRead(const void *qv, const unsigned **blockOut,
+                        unsigned long long *sizeOut)
+{
+    const unsigned long long *v;
+    void *blk = NULL;
+
+    if (blockOut)
+        *blockOut = NULL;
+    if (sizeOut)
+        *sizeOut = 0;
+    if (!meshQvBlock(qv, &blk))
+        return 0;
+    v = (const unsigned long long *)blk;
+    __try {
+        if (!plausiblePtr((const void *)v[0]))
+            return 0;
+        if (v[3] == 0 || v[3] > MESH_MAX_N)
+            return 0;
+        if (blockOut)
+            *blockOut = (const unsigned *)v[0];
+        if (sizeOut)
+            *sizeOut = v[3];
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+/* how many of the mask's first n bits are set; -1 when the block could
+ * not be read at all (a verdict of "unreadable", never of "none set") */
+static long long meshPopcount(const unsigned *block, unsigned long long n)
+{
+    unsigned long long kept = 0, i;
+
+    __try {
+        for (i = 0; i < n; i++)
+            kept += (block[i >> 5] >> (i & 31)) & 1u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+    return (long long)kept;
+}
+
+/* Compact rotList/tranList to the scans the payload says are in.
+ * Returns 1 when the payload was changed (and logged it), 0 when it was
+ * left exactly as it arrived - for any reason, including "nothing to
+ * drop".  Every number is read from the payload itself and cross-checked
+ * against the others; the compaction log line reports the decoded counts
+ * of a real run. */
+static int meshCompact(void *map)
+{
+    void *qvMesh, *qvRot, *qvTran, *qvMask;
+    unsigned long long *mesh = NULL, *rot = NULL, *tran = NULL;
+    const unsigned *block = NULL;
+    unsigned long long maskN = 0, n = 0, kept = 0, k = 0, r, w;
+    char why[128];
+
+    why[0] = 0;
+    qvMesh = qmapFind(map, "meshList");
+    qvRot  = qmapFind(map, "rotList");
+    qvTran = qmapFind(map, "tranList");
+    qvMask = qmapFind(map, MESH_MASK_KEY);
+
+    if (!qvMesh || !qvRot || !qvTran || !qvMask)
+        _snprintf_s(why, sizeof why, _TRUNCATE, "keys missing (%s%s%s%s)",
+                    qvMesh ? "" : "meshList ",
+                    qvRot  ? "" : "rotList ",
+                    qvTran ? "" : "tranList ",
+                    qvMask ? "" : MESH_MASK_KEY);
+    else if (!meshVecRead(qvMesh, &mesh) || !meshVecRead(qvRot, &rot)
+             || !meshVecRead(qvTran, &tran))
+        strcpy_s(why, sizeof why,
+                 "a list value is not the {begin,end,cap} shape");
+    else if (!meshMaskRead(qvMask, &block, &maskN))
+        strcpy_s(why, sizeof why, "the flag list is not a bit block");
+    /* the shape checks below re-read the lists' first qwords outside a
+     * local __try; the single caller (det_recvProjects) boxes the whole
+     * call in its own SEH, so a fault here still fails open.  Keep that
+     * box if this function ever grows a second caller. */
+    else if ((rot[1] - rot[0]) % 8 || (tran[1] - tran[0]) % 8
+             || (mesh[1] - mesh[0]) % 16)
+        strcpy_s(why, sizeof why,
+                 "a used range is not a whole number of elements");
+    else if ((n = (rot[1] - rot[0]) / 8) != (tran[1] - tran[0]) / 8)
+        _snprintf_s(why, sizeof why, _TRUNCATE,
+                    "rot/tran counts differ (%llu/%llu)",
+                    (rot[1] - rot[0]) / 8, (tran[1] - tran[0]) / 8);
+    else if (n == 0 || n > MESH_MAX_N)
+        _snprintf_s(why, sizeof why, _TRUNCATE,
+                    "scan count %llu out of range", n);
+    else if (!plausiblePtr((const void *)(ULONG_PTR)rot[0])
+             || !plausiblePtr((const void *)(ULONG_PTR)tran[0]))
+        strcpy_s(why, sizeof why, "a list base pointer is not plausible");
+    else if (maskN != n)
+        _snprintf_s(why, sizeof why, _TRUNCATE,
+                    "mask size %llu != %llu scans", maskN, n);
+    else {
+        long long c = meshPopcount(block, n);
+
+        if (c < 0)
+            strcpy_s(why, sizeof why, "the flag block could not be read");
+        else if ((kept = (unsigned long long)c) == 0)
+            strcpy_s(why, sizeof why,
+                     "no scan is in - the merge would be empty "
+                     "(the all-hidden guard's own case, stock keeps it)");
+        else if ((mesh[1] - mesh[0]) / 16 != kept)
+            _snprintf_s(why, sizeof why, _TRUNCATE,
+                        "mesh count %llu != %llu flags set",
+                        (mesh[1] - mesh[0]) / 16, kept);
+    }
+
+    if (why[0]) {
+        if (g_verbose && logBudget(&g_meshUntouchedLeft))
+            MOD_LOG("mesh-fix: %s - payload untouched", why);
+        return 0;
+    }
+    if (kept == n) {
+        if (g_verbose && logBudget(&g_meshUntouchedLeft))
+            MOD_LOG("mesh-fix: %llu scan(s), all in - already aligned", n);
+        return 0;
+    }
+
+    /* the compaction itself: kept d-pointers move down (w <= r always,
+     * so a plain qword copy never clobbers a later source), `end`
+     * shrinks by k*8.  Both lists are done back to back on memory that
+     * was just validated and is owned by this payload alone. */
+    k = n - kept;
+    __try {
+        unsigned long long *slot;
+
+        w = 0;
+        slot = (unsigned long long *)(void *)(ULONG_PTR)rot[0];
+        for (r = 0; r < n; r++) {
+            if (((block[r >> 5] >> (r & 31)) & 1u) == 0)
+                continue;
+            if (w != r)
+                slot[w] = slot[r];
+            w++;
+        }
+        rot[1] -= k * 8;
+        w = 0;
+        slot = (unsigned long long *)(void *)(ULONG_PTR)tran[0];
+        for (r = 0; r < n; r++) {
+            if (((block[r >> 5] >> (r & 31)) & 1u) == 0)
+                continue;
+            if (w != r)
+                slot[w] = slot[r];
+            w++;
+        }
+        tran[1] -= k * 8;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static volatile LONG faulted;
+        if (InterlockedIncrement(&faulted) == 1)
+            MOD_LOG("mesh-fix faulted mid-compaction - the merge may "
+                        "see a half-aligned payload");
+        return 0;
+    }
+
+    if (g_verbose && logBudget(&g_meshCompactedLeft))
+        MOD_LOG("mesh-fix: %llu scan(s) in the merge, %llu left out - "
+                    "rot/tran re-aligned to the mesh (mask and the "
+                    "already-aligned lists untouched)", n, k);
+    return 1;
+}
+
+/* the detour: compact, then hand the command to the vendor untouched.
+ * Runs once per merge on a merge thread; the master switch is read per
+ * call exactly like the gate reads it, so `enabled = 0` is a true
+ * pass-through. */
+static unsigned int __fastcall det_recvProjects(void *self, void *map)
+{
+    __try {
+        if (GetPrivateProfileIntW(L"Settings", L"enabled", 1, g_selFile))
+            meshCompact(map);           /* logs its own outcome */
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static volatile LONG faulted;
+        if (InterlockedIncrement(&faulted) == 1)
+            MOD_LOG("mesh-fix fault while reading the merge payload - "
+                        "the command goes through untouched");
+    }
+    return ((FnRecvProjects)g_meshOrig)(self, map);
+}
+
+/* Find the procedure that materialises `name` with a rip-relative lea
+ * and map every xref to the function entry containing it through the
+ * image's .pdata (exception) directory: RUNTIME_FUNCTION { begin, end,
+ * unwind }, 12 bytes each, covering every function of an x64 image.
+ * All xrefs must agree on ONE entry - no .pdata, no xrefs, an xref no
+ * entry claims, or two entries and the answer is "not proven".  (The
+ * lea pattern this accepts is the one the shipped build uses,
+ * `48 8D <reg>`; a build that switched registers would simply stop
+ * matching and fail open, which is the designed behaviour.) */
+static int procAnchor(HMODULE m, const char *name, void **fnOut,
+                      unsigned long long *rvaOut)
+{
+    unsigned char *base = (unsigned char *)m;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_SECTION_HEADER *sec;
+    IMAGE_DATA_DIRECTORY *dirs;
+    const unsigned char *pdata = NULL, *pEnd = NULL;
+    unsigned char *strVa = NULL;
+    size_t n = strlen(name);
+    unsigned long long first = 0;
+    int haveFirst = 0, s;
+
+    __try {
+        nt = (IMAGE_NT_HEADERS *)(base + *(const int *)(base + 0x3C));
+        sec = (IMAGE_SECTION_HEADER *)
+              ((unsigned char *)&nt->OptionalHeader
+               + nt->FileHeader.SizeOfOptionalHeader);
+        dirs = nt->OptionalHeader.DataDirectory;
+
+        /* .pdata without a single entry proves nothing */
+        if (dirs[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress == 0
+            || dirs[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size < 12)
+            return 0;
+        pdata = base
+                + dirs[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
+        pEnd = pdata + dirs[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+        if (pdata < base
+            || pEnd > base + nt->OptionalHeader.SizeOfImage)
+            return 0;
+
+        /* 1. the name string in an initialized-data section, NUL on both
+         *    sides - the same search sceneAnchor() does */
+        for (s = 0; s < nt->FileHeader.NumberOfSections && !strVa; s++) {
+            IMAGE_SECTION_HEADER *sh = sec + s;
+            unsigned char *sv, *se, *z;
+
+            if (!(sh->Characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA))
+                continue;
+            sv = base + sh->VirtualAddress;
+            se = sv + sh->Misc.VirtualSize;
+            for (z = sv; z + n + 1 <= se; z++)
+                if (z[n] == 0 && memcmp(z, name, n) == 0
+                    && (z == sv || z[-1] == 0)) {
+                    strVa = z;
+                    break;
+                }
+        }
+        if (!strVa)
+            return 0;
+
+        /* 2. every rip-relative lea of that string in an executable
+         *    section, each mapped to its containing .pdata entry */
+        for (s = 0; s < nt->FileHeader.NumberOfSections; s++) {
+            IMAGE_SECTION_HEADER *sh = sec + s;
+            unsigned char *sv, *se, *q;
+            const unsigned char *tgt;
+            int reg;
+
+            if (!(sh->Characteristics & IMAGE_SCN_MEM_EXECUTE))
+                continue;
+            sv = base + sh->VirtualAddress;
+            se = sv + sh->Misc.VirtualSize;
+            for (q = sv; q + 7 <= se; q++) {
+                unsigned rva;
+                const unsigned char *e;
+                int found = 0;
+
+                if (!leaRip(q, &reg, &tgt) || tgt != strVa)
+                    continue;
+                rva = (unsigned)(q - base);
+                for (e = pdata; e + 12 <= pEnd; e += 12) {
+                    unsigned long long b
+                        = *(const unsigned *)(const void *)e;
+                    unsigned long long en
+                        = *(const unsigned *)(const void *)(e + 4);
+
+                    if (rva >= b && rva < en) {
+                        if (!haveFirst) {
+                            first = b;
+                            haveFirst = 1;
+                        } else if (first != b)
+                            return 0;   /* the string lives in two functions */
+                        found = 1;
+                        break;
+                    }
+                }
+                if (!found)
+                    return 0;           /* an xref no entry claims */
+            }
+        }
+        if (!haveFirst)
+            return 0;                   /* the string is never lea'd */
+        if (!scInExec(nt, sec, base, base + first))
+            return 0;                   /* the entry is not code */
+        *fnOut = (void *)(base + first);
+        *rvaOut = first;
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return 0;
+}
+
+/* 1 = done (PostProcess.dll was mapped: hooked, or definitively not
+ * provable here); 0 = not mapped yet, keep waiting */
+static int meshTry(void)
+{
+    HMODULE m = GetModuleHandleA("PostProcess.dll");
+    void *fn = NULL;
+    unsigned long long rva = 0;
+
+    if (!m)
+        return 0;
+    InterlockedExchange(&g_meshDone, 1);
+
+    if (!procAnchor(m, MESH_ANCHOR, &fn, &rva)) {
+        if (g_verbose)
+            MOD_LOG("mesh-fix: receiveProjectsData not provable in "
+                        "PostProcess.dll - the merge stays stock here");
+        return 1;
+    }
+    if (g_host->hook(fn, (void *)det_recvProjects, &g_meshOrig))
+        MOD_LOG("mesh-fix: hooked receiveProjectsData "
+                    "(PostProcess.dll+0x%llX) - rot/tran re-aligned to "
+                    "the payload's own mask on every merge", rva);
+    else
+        MOD_LOG("mesh-fix: receiveProjectsData hook refused - the merge "
+                    "stays stock here");
+    return 1;
+}
+
+/* the mesh-fix thread: waits for PostProcess.dll on its own, because
+ * that DLL is the fusion engine's and the hub UI never maps it - this
+ * wait must not sit between the gate loop and the eye watch.  Same
+ * rule as everywhere else: the notification merely wakes it, this
+ * thread owns the install. */
+static DWORD WINAPI meshWorker(LPVOID arg)
+{
+    ULONGLONG t0 = GetTickCount64();
+
+    (void)arg;
+    for (;;) {
+        meshTry();
+        if (g_meshDone)
+            break;
+        if (GetTickCount64() - t0 > 900000) {
+            if (g_verbose)
+                MOD_LOG("mesh-fix: PostProcess.dll never mapped in "
+                            "this process - the consumer stays stock");
+            break;
+        }
+        WaitForSingleObject(g_wake, 500);
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* DLL load notification: only wakes the worker; the worker owns ALL   */
 /* install work (MinHook must never run while the loader lock is held) */
@@ -2948,6 +3463,22 @@ static DWORD WINAPI worker(LPVOID arg)
     if (!notif && g_verbose)
         MOD_LOG("dll notification unavailable, "
                     "polling only");
+
+    /* v1.9.0: the consumer-side alignment fix gets a thread of its own -
+     * it waits for PostProcess.dll, which only the processes that build
+     * the mesh map, and that wait must not delay the gate loop or the
+     * eye watch behind it */
+    if (g_meshFix && exeAllowed("gate_exes", GATE_EXES)) {
+        HANDLE mt;
+        DWORD  mtid;
+
+        mt = CreateThread(NULL, 0, meshWorker, NULL, 0, &mtid);
+        if (mt)
+            CloseHandle(mt);
+        else if (g_verbose)
+            MOD_LOG("mesh-fix thread not created - the merge "
+                        "alignment stays stock");
+    }
 
     while (!g_installed && !g_broken) {
         tryInstall();
@@ -3025,6 +3556,10 @@ EX_EXPORT int ex_init(const ExHost *host)
     g_eyeReapply = host->cfg_int(host, "eye_reapply", 0);
     g_sceneWatch = host->cfg_int(host, "scene_watch", 1);
     g_sceneFilter = host->cfg_int(host, "scene_filter", 1);
+    /* 1.9.0: consumer-side alignment fix - on every merge, rotList and
+     * tranList are compacted to the payload's own flag mask so the
+     * transforms stay paired with the meshes (research section 22) */
+    g_meshFix = host->cfg_int(host, "mesh_fix", 1);
 
     {   /* the exe name drives the hook allowlists - resolve it before the
          * worker thread starts */
@@ -3059,11 +3594,11 @@ EX_EXPORT int ex_init(const ExHost *host)
         char env[96];
 
         _snprintf_s(env, sizeof env, _TRUNCATE,
-                    " sf=%d qt=%d mp=%d ah=%d",
+                    " sf=%d qt=%d mp=%d ah=%d mf=%d",
                     GetModuleHandleA("Sn3DFile.dll") != 0,
                     GetModuleHandleA("Qt5Core.dll") != 0,
                     GetModuleHandleA("Sn3DMultiProjects.dll") != 0,
-                    g_allHidden);
+                    g_allHidden, g_meshFix);
         host->log("selective_mesh v%s armed in pid=%lu exe=%s%s",
                   MOD_VERSION, (unsigned long)GetCurrentProcessId(),
                   g_exeName, env);

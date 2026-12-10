@@ -49,7 +49,7 @@ and no eyes of their own. So the hub writes what you hid into one small
 an archive - the `[uuid]` sections are dropped when the hub starts, which
 is what this module has assumed since 1.4.6 (2026-11-24): the vendor shows a
 re-opened project's scans again, so an old hide describes a tree that is gone.
-What 1.8.0 guarantees on its own is the reset at hub start (section 10, and
+What 1.8.0 guarantees on its own is the reset at hub start (section 11, and
 the open question at the end of section 5).
 
 One rule bends that ("no" is normally final): if a merge would end up
@@ -59,6 +59,13 @@ step never finishes on an empty input. Section 4 has the guard, and
 [research section 20](../../docs/research/merge-common-mesh.md) has the
 measurement behind it.
 
+One exclusion also exposed a second vendor defect: the senders append a
+scan's rot/tran on **both** sides of the cloud-flag branch but its mesh
+only on the "in" side, and the consumer pairs `rot[i]`/`tran[i]` with
+`mesh[i]` by index - so one excluded scan slides every later scan out of
+alignment. Component G (section 10) re-aligns the payload on the
+consumer side, from the payload's own flag mask.
+
 ## 2. Process topology
 
 One DLL, loaded into every process the host injects, but it only ever
@@ -67,7 +74,7 @@ comma-separated, case-insensitive, matched against the exe basename):
 
 | key | default | why |
 |-----|---------|-----|
-| `gate_exes` | `EXStar Hub.exe,scanservice.exe,Sn3DprocessManager.exe` | the processes that actually run the `Sn3DMultiProjects` merge loop |
+| `gate_exes` | `EXStar Hub.exe,scanservice.exe,Sn3DprocessManager.exe` | the processes that actually run the `Sn3DMultiProjects` merge loop - and the only ones the consumer-side alignment fix (component G) hooks |
 | `eyewatch_exes` | `EXStar Hub.exe` | the QML UI process, i.e. where the eye icons and the scene plugin live |
 
 A process outside `gate_exes` logs one line and stays completely inert
@@ -86,7 +93,9 @@ not a style choice here.
 | `ex_get_info()` | loader | returns `g_info` (`"selective_mesh"`, "Selective Mesh", `MOD_VERSION`) |
 | `ex_init()` | host's init thread | reads config, resolves the exe basename for the allowlists, computes `g_selFile`, creates the wake event, starts the worker. Returns non-zero only if the event or thread cannot be created. |
 | `worker()` | the module's single worker thread | everything dangerous happens here, never under the loader lock |
+| `meshWorker()` | the module's second thread (gated processes only, since 1.9.0) | waits for `PostProcess.dll` and installs the alignment fix (component G); its own thread so the wait never delays the gate loop or the eye watch |
 | `det_isCloud` / thunk | any thread of a gated process | the merge loop's own threads |
+| `det_recvProjects` | a merge thread of a gated process | once per merge: compacts the payload's rot/tran lists, then calls the vendor (component G) |
 | `det_meta` | the hub's Qt UI thread | the only thread that may re-issue eyes |
 | `eyeRetryTimer` | the same Qt UI thread | `SetTimer(NULL, ...)`, fires 300 ms later in that thread's message loop |
 
@@ -100,10 +109,15 @@ not a style choice here.
    touch the file, and never in the sibling processes, which only read it.
 2. `armNotify()` - `ntdll!LdrRegisterDllNotification`; every DLL load
    sets `g_wake`. If unavailable, the loop degrades to polling (logged).
-3. **Gate phase**: loop `tryInstall()` until installed or broken, waking
+3. **Mesh-fix thread** (since 1.9.0, only when `mesh_fix` and the exe is
+   in `gate_exes`): `meshWorker()` waits for `PostProcess.dll`, resolves
+   `receiveProjectsData` with `procAnchor()` and hooks it (component G).
+   It shares `g_wake` with the worker; the install rule is the same -
+   the notification wakes, the thread installs.
+4. **Gate phase**: loop `tryInstall()` until installed or broken, waking
    on DLL loads, 50 ms poll during the first 10 s and 500 ms after,
    giving up after 15 min (`Sn3DFile.dll never mapped in this process`).
-4. **UI phase** (only when `eyewatch` and the exe is in `eyewatch_exes`):
+5. **UI phase** (only when `eyewatch` and the exe is in `eyewatch_exes`):
    loop `eyeTry()` and, when `scene_watch || scene_filter || eye_reapply`,
    `sceneTry()`, until both report done or 10 min elapse, 1 s poll. The
    `SetCurrentEnv` hook is armed for `eye_reapply` even when the watch
@@ -445,7 +459,81 @@ nothing to intercept today and stays off in the shipped ini - it is kept
 because a vendor build that does send one would be filtered correctly,
 and because it fails open.
 
-## 10. Data files
+## 10. Component G - the mesh alignment fix (v1.9.0)
+
+**The bug.** Hiding one scan's eye used to leave the scans *after* it in
+the final common mesh at their pre-alignment poses. The two senders in
+`Sn3DMultiProjects.dll` append a scan's rot and tran on **both** sides of
+the `isGenerateCloud` branch, but the mesh, the uuid and the markers only
+on the "yes" side, while `isGenerateCloudFlagList` gets one bit per scan
+either way. The consumer - `Sn3DPostProcess::LaserMeshGenerateController::
+receiveProjectsData` in `PostProcess.dll` - pairs `rot[i]`/`tran[i]` with
+`mesh[i]` by index, so one exclusion slides every later pair. The same
+latent misalignment hits a scan whose own vendor cloud flag is off; the
+eye only made it reachable with one click. Evidence:
+docs/research/merge-common-mesh.md section 22.
+
+**The fix.** On every merge, the payload's own flag mask compacts
+`rotList`/`tranList` in place - the k d-pointers of the excluded scans
+are skipped, the kept ones move down (w <= r, a plain qword copy), `end`
+shrinks by k*8. The mask, the uuids, the meshes, the paths and the
+markers were appended only for the scans that are in and are not touched.
+The sender's data, the project files and the on-disk layout are never
+written: the stock-open guarantee holds by construction.
+
+**The payload shapes, measured from the vendor's own code** (section 22):
+each list value is a `{begin, end, cap}` triple of pointers; rot/tran
+carry 8-byte elements (a QList d-pointer each - the consumer's own copy
+constructor walks them with `(end-begin)>>3`), meshList carries 16-byte
+elements (`>>4`, each a refcounted handle); the flag list is a
+`std::vector<bool>`: `[0]` = the bit block (32-bit words), `[3]` = the
+size in bits, bit i at word `i>>5`, position `i&31`. The QVariant holds
+these heap values behind a `PrivateShared` hop: the type tag is at
+`+0x08`, and with `is_shared` (bit 30) set the union is a
+`PrivateShared*` whose `ptr` is the block above - exactly what
+`QVariant::constData()` hands the consumer's own copy constructors
+(`meshQvBlock` reads it that way; an inline value, the union itself the
+block as for name lists, is accepted too). The metatype ids are
+registered dynamically, so nothing here checks an id - every shape is
+checked structurally.
+
+**Checks before any touch** (any mismatch = "payload untouched", logged
+with the reason): all four keys present; each list `{begin <= end <= cap}`
+with a whole number of elements; rot count == tran count == N (N in
+`(0, 4096]`); list bases plausible; mask size == N; popcount in `(0, N]`;
+mesh count == popcount. The compaction itself runs under SEH on memory
+that was just validated and is owned by this payload alone.
+
+**The leak, stated plainly.** The payload's teardown still walks
+`[begin, end)`, so the kept d-pointers are released exactly once (they
+behave as stock) and the k excluded ones are never touched again: a
+bounded leak per excluded scan per merge - the price of not copying the
+lists - and the reason no double free is possible.
+
+**The anchor.** `receiveProjectsData` is neither exported nor a moc slot;
+the only handle on it is the QDebug literal carrying its full name
+(`Sn3DPostProcess::LaserMeshGenerateController::receiveProjectsData`,
+unique in the image). `procAnchor()` finds that string in an
+initialized-data section, collects every `lea reg,[rip+str]` in an
+executable section, and maps each xref to the function entry that
+contains it through the image's `.pdata` (exception) directory -
+`RUNTIME_FUNCTION { begin, end, unwind }`, 12 bytes each. All xrefs must
+agree on ONE entry; no `.pdata`, no xrefs, an xref no entry claims, or
+two entries and the module logs once and stays out. On 2.1.0-10: the
+string at RVA `0x160590`, 11 xrefs (all `lea rdx`), one entry
+`{0x100290, 0x1028C6}` - re-verified against the raw bytes, no REA
+middleman. The hook fires once per merge (the single caller is
+`LaserMeshGenerateController::commonExecute`, on `cmd ==
+"sendPrjsMeshDataToFZ"`), never on a hot path.
+
+**Containment.** The thread only starts in `gate_exes` processes with
+`mesh_fix = 1`; `[Settings] enabled = 0` in the session `.ini` is re-read
+per merge and makes the detour a true pass-through. The hub UI never maps
+`PostProcess.dll`, so there the thread simply times out after 15 min
+(logged, `verbose`) - and because it has its own thread, that wait never
+delays the gate loop or the eye watch.
+
+## 11. Data files
 
 | file | role | written by |
 |------|------|-----------|
@@ -463,7 +551,9 @@ reads nor migrates it.
 
 The file is deliberately disposable: deleting it while the hub runs is the
 same as showing every eye, and the master key is the only thing in it that
-is meant to survive a restart.## 11. Configuration (`modules\selective_mesh.ini`)
+is meant to survive a restart.
+
+## 12. Configuration (`modules\selective_mesh.ini`)
 
 Read once in `ex_init` through the host's `cfg_int`/`cfg_string`, so a
 change needs a process restart. Defaults below are the code defaults;
@@ -475,17 +565,18 @@ the shipped ini states them explicitly and keeps `scene_filter = 0`.
 | `eyewatch` | 1 | worker's UI phase at all |
 | `eye_gate` | 1 | eye -> `.ini` persistence (`eyeRecord`), and the gate consulting the eye channels at all |
 | `all_hidden` | 1 | `allHiddenNow` - the "this merge would be empty" guard (section 4) |
+| `mesh_fix` | 1 | component G: whether `meshWorker` starts and the consumer hook compacts the payload (section 10) |
 | `eye_reapply` | 0 (since 1.6.1 - on, the toggle can hang the hub during the env switch) | component E, and arming `SetCurrentEnv` for it |
 | `scene_watch` | 1 | `sceneProbe` |
 | `scene_filter` | 1 | `sceneHideDecide` / `sceneNodeDecide` |
-| `gate_exes` | `EXStar Hub.exe,scanservice.exe,Sn3DprocessManager.exe` | `tryInstall` |
+| `gate_exes` | `EXStar Hub.exe,scanservice.exe,Sn3DprocessManager.exe` | `tryInstall`, and the mesh-fix thread (component G) |
 | `eyewatch_exes` | `EXStar Hub.exe` | worker's UI phase |
 | `file` | unset -> `SEL_FILE` | `g_selFile`, the session `.ini` path (a lab switch) |
 
 The host also gates the log itself: `[host] log = 1` in `modules.ini`
 must be on for anything here to reach `mod.log`.
 
-## 12. Log catalogue
+## 13. Log catalogue
 
 All lines are prefixed `selective_mesh: ` (`MOD_LOG`) and land in the
 host's `mod.log`. "budget" = the one-shot counter behind the line
@@ -499,7 +590,7 @@ never flood the log.
 | `HandlePrjFile::isGenerateCloud not found in Sn3DFile.dll - staying out of it` | `tryInstall` | build changed: fail-open, investigate |
 | `thunk alloc failed - app stays stock` / `detour refused - app stays stock` | `tryInstall` | hook infrastructure refused: fail-open |
 | `hooked HandlePrjFile::isGenerateCloud (active for Sn3DMultiProjects.dll callers) - see <file>` | `tryInstall` | gate armed |
-| `selective_mesh v<ver> armed in pid=<pid> exe=<exe> sf=<0|1> qt=<0|1> mp=<0|1> ah=<0|1>` | `ex_init` (host log) | what was already mapped at init (`sf` Sn3DFile, `qt` Qt5Core, `mp` Sn3DMultiProjects) and `ah` = `all_hidden` as read |
+| `selective_mesh v<ver> armed in pid=<pid> exe=<exe> sf=<0|1> qt=<0|1> mp=<0|1> ah=<0|1> mf=<0|1>` | `ex_init` (host log) | what was already mapped at init (`sf` Sn3DFile, `qt` Qt5Core, `mp` Sn3DMultiProjects), `ah` = `all_hidden` and `mf` = `mesh_fix` as read |
 | `gate uuid=<uuid|-> ra=+0x<off> impl=<p> vendor=<0|1> <why> -> include\|SKIP` | `decideCloud` | the per-scan decision: the scan id, which merge sender asked (`ra`), the vendor's own answer, `why` (one of the `WHY_*` words) and the outcome (200) |
 | `all <n> scans of this merge are hidden - exclusions ignored, every scan goes in (...)` | `allHiddenNow` | the guard fired for this run (20) |
 | `all-hidden guard: no register of the merge caller held a list containing self=<p> (<n> of 11 read as a list) - guard off` | `allHiddenNow` | no candidate matched: fail-open (20, `verbose`) |
@@ -529,11 +620,21 @@ never flood the log.
 | `watching scene command <name> (log|filter|both) at +0x<X>` | `sceneTry` | anchor hit and armed |
 | `scene command <name> hook refused` | `sceneTry` | that one command stays unhooked |
 | `no scene command handler found - viewport watch stays off` | `sceneTry` | anchor missed; the gate is unaffected |
+| `mesh-fix: hooked receiveProjectsData (PostProcess.dll+0x<off>) - rot/tran re-aligned to the payload's own mask on every merge` | `meshTry` | alignment fix armed (component G) |
+| `mesh-fix: receiveProjectsData not provable in PostProcess.dll - the merge stays stock here` | `meshTry` | anchor missed: no `.pdata`, no matching xrefs, or xrefs in two entries - fail-open (`verbose`) |
+| `mesh-fix: receiveProjectsData hook refused - the merge stays stock here` | `meshTry` | the host's MinHook refused: fail-open |
+| `mesh-fix: PostProcess.dll never mapped in this process - the consumer stays stock` | `meshWorker` | 15 min timeout - expected in the hub UI, which never maps the fusion engine (`verbose`) |
+| `mesh-fix thread not created - the merge alignment stays stock` | `worker` | `CreateThread` failed (`verbose`) |
+| `mesh-fix: <why> - payload untouched` | `meshCompact` | a shape check failed - the vendor's own pairing runs, with the reason (40, `verbose`) |
+| `mesh-fix: <n> scan(s), all in - already aligned` | `meshCompact` | nothing to drop (40, `verbose`) |
+| `mesh-fix: <n> scan(s) in the merge, <k> left out - rot/tran re-aligned to the mesh (...)` | `meshCompact` | the compaction ran - this is the line that confirms the payload shapes on a live build (40, `verbose`) |
+| `mesh-fix fault while reading the merge payload - the command goes through untouched` | `det_recvProjects` | SEH caught something; logged once |
+| `mesh-fix faulted mid-compaction - the merge may see a half-aligned payload` | `meshCompact` | SEH inside the compaction itself; logged once |
 | `dll notification unavailable, polling only` | `worker` | `LdrRegisterDllNotification` missing |
 | `Sn3DFile.dll never mapped in this process - nothing to do here` | `worker` | 15 min timeout, gated allowlist but no merge code |
 | `meta scan of <class> faulted` | `metaFind` | SEH during the offline-style scan |
 
-## 13. In-memory state
+## 14. In-memory state
 
 | state | cap | owner / locking |
 |-------|-----|-----------------|
@@ -543,9 +644,9 @@ never flood the log.
 | `g_probe[]` seen caller sites | 40 (`SITE_MAX`) | `g_probeBusy` guards the survey |
 | `g_ahState/List/Count/IniLo/IniHi/When` all-hidden verdict | 1 verdict | plain words, re-decided when the selection `.ini` mtime changes or after `AH_TTL_MS` (4 s); `g_ahBusy` lets one thread decide while the others use the last verdict |
 | `g_metaSeen[]` metacall traffic | 32 | `g_eyeBusy` |
-| counters: `g_installed`, `g_broken`, `g_eyeDone`, `g_sceneDone`, `g_retryPending`, `g_reapplyBusy`, the all-hidden log budgets (`g_ahFired/Seen/Miss/Block/Dumped`) | - | interlocked, all fail-open on the safe side |
+| counters: `g_installed`, `g_broken`, `g_eyeDone`, `g_sceneDone`, `g_meshDone`, `g_retryPending`, `g_reapplyBusy`, the all-hidden log budgets (`g_ahFired/Seen/Miss/Block/Dumped`), the mesh-fix budgets (`g_meshUntouchedLeft/CompactedLeft`) | - | interlocked, all fail-open on the safe side |
 
-## 14. Failure modes
+## 15. Failure modes
 
 Every branch below leaves the app **stock** (the vendor answer, the
 vendor command) - there is no path where an unrecognised situation
@@ -566,10 +667,13 @@ changes behaviour:
 | a list item or its id unreadable | that scan counts as visible -> the guard does not fire (an empty merge is never forced open on a guess) |
 | saved `rcx` is not `self` | normal, not a contract: the block is accepted on its content, the value only shows up in the block dump |
 | hook refused by the host | stock, logs |
+| the merge payload's shapes not proven (a key missing, a count that disagrees with the mask, an unreadable flag block) | the command goes through with the vendor's own pairing, one log line with the reason |
+| the `receiveProjectsData` anchor ambiguous (no `.pdata`, no xrefs, xrefs in two entries) | the alignment fix idles, logs once; the gate is unaffected |
+| a fault inside the compaction itself | SEH, one log line; the vendor processes the payload as it stands |
 | re-apply on the wrong thread | skipped by design |
 | deleting the session .ini | behaviour returns to stock exactly, until the next eye click rewrites it |
 
-## 15. Tooling around this module
+## 16. Tooling around this module
 
 | tool | what it proves |
 |------|----------------|
@@ -582,7 +686,7 @@ changes behaviour:
 | `tools/func_str.c` | strings referenced inside a function's prologue->`ret` range |
 | `tools/deploy_module.ps1` | install this module into the product folder (keeps `winmm.dll`/`ExStarRec.dll`, sets the switch set it is being tested with, records the installed file's hash) |
 
-## 16. Naming (1.6.0 rename)
+## 17. Naming (1.6.0 rename)
 
 | thing | until 1.5.8 | from 1.6.0 |
 |-------|-------------|------------|

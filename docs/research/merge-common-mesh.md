@@ -897,8 +897,9 @@ answered. The merge asks twice per press (the two senders, `ra`
 
 **Where an empty input dies.** The receiving side of the send is
 `Sn3DPostProcess::LaserMeshGenerateController::receiveProjectsData`
-(`PostProcess.dll`, RVA `0xFF850`; found from the `uuidHideList` string at
-`0x18015F4D0`, its only xref). It pulls `uuidList`, `meshList`, `pathList`,
+(`PostProcess.dll`, `FUN_180100290`, entry RVA `0x100290`; found through
+the method-name QDebug literal, §22). It
+pulls `uuidList`, `meshList`, `pathList`,
 `markersList`, `rotList`, `tranList` and `isGenerateCloudFlagList` out of
 the command, files the plain uuids at `this+0x90` and the hidden ones at
 `this+0x98`, and then:
@@ -1127,3 +1128,145 @@ survived.
 
 Net: about 300 lines out of `selective_mesh.c`, about 500 out of
 `manager.c`, and a user surface consisting of one icon.
+
+## 22. The alignment bug: rot/tran slide against the meshes, and the consumer-side compaction (1.9.0)
+
+**The report.** After Project Alignment, hiding the eye of at least one
+scan breaks the alignment in the final common mesh: the scans that follow
+the hidden one land at their pre-alignment poses. The exclusion itself
+works - the hidden scan is out - so the bug is not in the gate, it is in
+what the gate's "no" does to the payload's other lists.
+
+**The sender side, established first** (Sn3DMultiProjects.dll, both
+senders `FUN_18007def0` and `FUN_180082f30`; the gate log's `ra`
+`+0x7E3BB` / `+0x83097` are the two call sites): each iteration of the
+merge loop asks `HandlePrjFile::isGenerateCloud(item+0x28)` and then
+branches. The "yes" branch appends the scan's mesh, uuid, rot, tran and
+markers to `meshList`/`uuidList`/`rotList`/`tranList`/`markersList` and
+pushes `1` into `isGenerateCloudFlagList`; the "no" branch appends the
+rot and tran **as well**, pushes `0` into the flag list, and reports the
+uuid in `uuidHideList`. So for a merge of N scans:
+
+```
+meshList / uuidList / markersList : one entry per INCLUDED scan
+rotList  / tranList               : one entry per scan (N), both branches
+isGenerateCloudFlagList           : one bit per scan (N), 1 = in
+```
+
+**The consumer side, re-measured against the raw bytes of PostProcess.dll
+(2.1.0-10, sha256 5c579727...460e0).** The receiver is
+`Sn3DPostProcess::LaserMeshGenerateController::receiveProjectsData`,
+`FUN_180100290`, entry RVA `0x100290`, body through `0x1028C6` (9781
+bytes). It is not exported (9 export names, none of them this) and no
+function pointer to it sits in `.rdata`/`.data`: its single caller is
+`LaserMeshGenerateController::commonExecute` (`FUN_1800fbf70`), which
+dispatches `cmd == "sendPrjsMeshDataToFZ"` to it as `(self, map)` and
+then sets `this+0xC1` under a lock. One call per merge, never a hot path.
+
+The consumer reads the command map with the same shape `qmapFind()` in
+the module uses (node `{left+0x8, right+0x10, key+0x18, value+0x20}`);
+inside the function body the keys are materialised with `lea rdx` at:
+`meshList` ×3, `rotList` ×2, `tranList` ×3, `isGenerateCloudFlagList`
+×3, `uuidList` ×1, `pathList` ×3, `markersList` ×3, plus
+`meshPointDisList` ×3 and `sophyMeshList` ×1 (values the consumer itself
+writes back). The pairing that breaks is the one §20 already showed at
+the head of the function: the merge input is sized from the mesh list -
+`(mesh.end - mesh.begin) >> 4` - and `rot[i]`/`tran[i]` are taken at the
+same index. One excluded scan removes a mesh entry but not its rot/tran
+entries, so every index after it reads the *previous* scan's transform:
+the alignment Project Alignment had just computed is gone for all but
+the scans before the first exclusion. The same latent misalignment hits
+a scan whose own vendor cloud flag is off; the eye only made it
+reachable with one click.
+
+**The container shapes, from the vendor's own registration and copy
+code** - not from recollection of any STL:
+
+- the rot/tran metatype is registered with **size `0x18`**
+  (`QMetaType::registerNormalizedType(name, FUN_18006e520, dtor, 0x18,
+  0x103, ...)`), i.e. `{begin, end, cap}`; its copy constructor
+  `FUN_18006d8d0` walks `(end - begin) >> 3` elements of **8 bytes**,
+  each a QList d-pointer copied through `FUN_18006d660` (share by
+  atomic refcount++, or detach);
+- the meshList metatype's copy constructor `FUN_18006d9a0` walks
+  `(end - begin) >> 4`: **16-byte** elements, each a refcounted handle
+  (the count at `element+8` is incremented under a lock);
+- the flag list is registered as **`std::vector<bool>`** (the name is
+  built at runtime from `typeName(1)` = "bool", `FUN_180075490`), size
+  `0x20`; the vendor's own push code in both DLLs writes `struct[0]` =
+  the bit block (32-bit words) and `struct[3]` = the size in bits, and
+  the consumer's own extraction reads `struct[3]` as the size - bit `i`
+  lives at word `i>>5`, position `i&31`.
+
+A QVariant holds these heap values behind a `PrivateShared` hop: the type
+tag is at `+0x08`, and with `is_shared` (bit 30) set the union is a
+`PrivateShared*` whose `ptr` is the `{begin, end, cap}` block above -
+exactly what `QVariant::constData()` hands the consumer's own copy
+constructors, and what `meshQvBlock` reproduces (an inline value, the
+union itself the block as `qv_layout.c` measures for name lists, is
+accepted too); the metatype ids are assigned at DLL init, so nothing in
+the fix checks an id - every shape is checked structurally, against the
+other lists' own counts.
+
+**The anchor, proven end to end on the raw bytes.** The receiver has no
+export and no moc slot of its own; the only handle on it is the QDebug
+literal carrying its full name,
+`Sn3DPostProcess::LaserMeshGenerateController::receiveProjectsData`
+(66 bytes + NUL) at RVA `0x160590` (`.rdata`, file offset `0x15EF90`).
+The name is unique as a NUL-terminated string - the substring also
+appears inside an `"...ERROR, receiveProjectsData"` message, which a
+both-sides-NUL search does not match. In `.text` there are exactly
+**11** `lea rdx,[rip+disp32]` xrefs to it (`48 8D 15 ...`), at RVAs
+`0x10048F, 0x10068F, 0x10088F, 0x100A94, 0x100C8F, 0x100E8F, 0x10159C,
+0x1020F3, 0x1022DC, 0x10242F, 0x102840` - all inside the function. The
+image's `.pdata` (the exception directory, `DataDirectory[3]`, VA
+`0x1C8000`, size `0xF798`, 5282 `RUNTIME_FUNCTION` entries of 12 bytes)
+maps **all 11** xrefs to the single entry `{begin=0x100290,
+end=0x1028C6, unwind=0x1A2B88}`. The entry's prologue is the standard
+MSVC sequence (`mov rax,rsp; push rbp/rsi/rdi/r12-r15; lea rbp;
+sub rsp,0xBE0`), so a 5-byte detour fits. The module's resolver
+(`procAnchor`) is exactly this procedure - string in an initialized-data
+section, `lea`-rip xrefs in executable sections, `.pdata` entry per xref,
+all xrefs must agree on one entry - with no RVAs in the shipped code.
+
+**The fix (strategy B: consumer-side, the payload's own mask).** On
+every merge, before the vendor body runs, `rotList`/`tranList` are
+compacted in place to the scans `isGenerateCloudFlagList` says are in:
+the kept d-pointers move down (`w <= r` always, a plain qword copy never
+clobbers a later source), `end` shrinks by `k*8`, and the mask, the
+uuids, the meshes, the paths and the markers - appended only for the
+scans that are in - are not touched. Why in-place is safe:
+
+- the payload is the command bus's own deserialised map (the single
+  caller above), owned by this dispatch; the sender's data and every
+  project file stay untouched, so the stock-open guarantee holds by
+  construction;
+- the elements are fresh refcount-1 QList d-pointers owned solely by the
+  payload; the payload's teardown still walks `[begin, end)`, so the
+  kept entries are released exactly once - they behave as stock - and the
+  `k` excluded ones are never touched again: a bounded leak per excluded
+  scan per merge, and the reason no double free is possible;
+- every count is cross-checked before anything is touched (all four keys
+  present; `{begin <= end <= cap}` with whole elements; rot count ==
+  tran count == N in `(0, 4096]`; mask size == N; popcount in `(0, N]`;
+  mesh count == popcount), any mismatch leaves the command exactly as it
+  arrived - the vendor's own pairing, the vendor's own result - and the
+  log names the reason. The decoded counts in the log line are what
+  confirms the shapes on the first live run.
+
+Strategies A (sender pushes a null mesh for excluded scans) and D
+(surgery on the sender's list pushes) were rejected earlier and stay
+rejected: A fights the vendor's own branch structure, D changes what two
+senders push and what `uuidHideList` reports. The consumer-side hook
+fires once per merge, lives only where `PostProcess.dll` is mapped
+(`gate_exes` processes, `mesh_fix = 1`), and re-reads `[Settings]
+enabled` per call, so the master switch is a true pass-through.
+
+**Verified live on 2.1.0-10 (2026-12-11).** Hiding one of three scans'
+eye and pressing Mesh Model, `mod.log` carries
+`mesh-fix: hooked receiveProjectsData (PostProcess.dll+0x100290)` at
+start and `mesh-fix: 3 scan(s) in the merge, 1 left out - rot/tran
+re-aligned to the mesh (...)` per merge, and the final mesh lands every
+visible scan at its aligned pose. The counts on that line are the layout
+proof on the installed build: rot/tran N=3 (24-byte range / 8), mask 3
+bits, popcount 2 == mesh count 2 (32-byte range / 16), k=1 left out.

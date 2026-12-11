@@ -53,6 +53,9 @@
 #include <gdiplus.h>
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "msimg32.lib")   /* GradientFill                     */
+/* WinINet: the one-per-start update check (see updThread below) */
+#include <wininet.h>
+#pragma comment(lib, "wininet.lib")
 
 #include "ghpath.h"                   /* the About card's GitHub mark     */
 
@@ -68,7 +71,7 @@
  * as well - taskkill without /T does not touch it when the hub dies */
 #define SCAN_EXE_NAME    L"scanservice.exe"
 #define SCAN_EXE_A       "scanservice.exe"
-#define MANAGER_VERSION  L"0.10.0"   /* keep in sync with $version in build.ps1 */
+#define MANAGER_VERSION  L"0.11.0"   /* keep in sync with $version in build.ps1 */
 #define PROXY_MARKER     L"ExStarMod.winmm.dll"   /* OriginalFilename of our proxy */
 /* The folder the interface opens with. A test build may point it at a copy
  * of the install tree (/DDEFAULT_APP_DIR=\"...\"), which is how the Settings
@@ -1893,6 +1896,234 @@ static RECT       g_setDbgR, g_setRepR, g_setGitR;
  * clicking it opens the browser, and the support report ends with it */
 #define GH_URL   L"https://github.com/LeXcite/EXStarHUB_mods"
 #define GH_LABEL L"github.com/LeXcite/EXStarHUB_mods"   /* what the card shows */
+
+/* ------------------------------------------------------------------ */
+/* update availability: one check per start, plus one per chip click   */
+/* ------------------------------------------------------------------ */
+/* The manager's only outbound request, made right after the window
+ * shows and again on every status-chip click while no notice is up:
+ * a single HTTPS GET against this project's releases API. The result
+ * raises a notice - the red cover in Settings > About and a red dot on
+ * the Settings nav row; the cover button and the status chip (while a
+ * notice is up) open GH_REL_URL, the hard-coded releases page, while
+ * the dot only marks where to look. A URL from the response is never
+ * opened, and nothing is ever downloaded or installed by the manager.
+ * Any failure is silent by design - offline, a DNS miss, a rate limit
+ * or a payload without a usable tag all resolve to "Up to date", and
+ * a failed check is never logged.                                     */
+#define GH_API_URL L"https://api.github.com/repos/LeXcite/EXStarHUB_mods/releases/latest"
+#define GH_REL_URL L"https://github.com/LeXcite/EXStarHUB_mods/releases"
+#define WM_UPD_CHECK (WM_APP + 6)     /* the check thread reported back  */
+
+static volatile LONG g_updAvail;      /* 1 while a newer release is known */
+static wchar_t       g_updVer[48];    /* its version, without the "v"    */
+static ExCtrl        g_updCtl;        /* the header chip's hover/press    */
+static BOOL          g_updPress;      /* a press that started on the chip */
+static ExCtrl        g_updBtnCtl;     /* the cover button's hover/press   */
+static RECT          g_setUpdR;       /* the About card's red cover       */
+static RECT          g_setUpdB;       /* its "Get update" button          */
+static volatile LONG g_updChecking;   /* 1 while a check is in flight     */
+
+/* the status chip's three faces: 0 = up to date, 1 = checking,
+ * 2 = the notice (owner decision 2026-12-11: the chip is permanent) */
+static int updState(void)
+{
+    if (InterlockedCompareExchange(&g_updAvail, 0, 0))
+        return 2;
+    if (InterlockedCompareExchange(&g_updChecking, 0, 0))
+        return 1;
+    return 0;
+}
+
+/* split "x.y.z" into up to 8 numeric components; FALSE on anything else
+ * (junk, an empty component, more than eight parts) - a malformed tag
+ * never raises a notice, the check stays silent                      */
+static BOOL updSplitVer(const wchar_t *s, long *out, int *n)
+{
+    int digits = 0;
+
+    *n = 0;
+    for (;;) {
+        long v = 0;
+
+        digits = 0;
+        for (; *s && *s != L'.'; s++) {
+            if (*s < L'0' || *s > L'9')
+                return FALSE;          /* junk inside a component       */
+            if (v > 99999999)
+                return FALSE;          /* absurd component: malformed   */
+            v = v * 10 + (*s - L'0');
+            digits++;
+        }
+        if (!digits)
+            return FALSE;              /* empty component ("1..2")      */
+        if (*n >= 8)
+            return FALSE;
+        out[(*n)++] = v;
+        if (!*s)
+            break;
+        s++;                            /* over the '.'                  */
+    }
+    return TRUE;
+}
+
+/* a newer than b: 1; older: -1; equal or malformed: 0 (silence) */
+static int updVerCmp(const wchar_t *a, const wchar_t *b)
+{
+    long ca[8], cb[8];
+    int na = 0, nb = 0, i, n;
+
+    if (!updSplitVer(a, ca, &na) || !updSplitVer(b, cb, &nb))
+        return 0;
+    n = na > nb ? na : nb;
+    for (i = 0; i < n; i++) {
+        long xv = i < na ? ca[i] : 0;
+        long yv = i < nb ? cb[i] : 0;
+
+        if (xv > yv)
+            return 1;
+        if (xv < yv)
+            return -1;
+    }
+    return 0;
+}
+
+/* the version out of a release label. The project rule is that the
+ * release title reads "EXStarHUB_mods vX.Y.Z" - the product name plus
+ * the version, never bare digits - and bare "vX.Y.Z" tags keep
+ * working; the first 'v' followed by a digit starts the version, a
+ * label that opens with a digit is taken whole, anything else fails */
+static const char *updFindVer(const char *s)
+{
+    const char *q;
+
+    for (q = s; *q; q++)
+        if ((*q == 'v' || *q == 'V') && q[1] >= '0' && q[1] <= '9')
+            return q + 1;
+    if (s[0] >= '0' && s[0] <= '9')
+        return s;
+    return NULL;
+}
+
+/* the value of one JSON string field, verbatim; FALSE when the field
+ * or its value is absent. The body is ASCII, so no parser is wanted */
+static BOOL updGrabStr(const char *buf, const char *field,
+                       char *out, size_t cap)
+{
+    const char *p;
+    size_t n = 0;
+
+    p = strstr(buf, field);
+    if (!p)
+        return FALSE;
+    p = strchr(p + strlen(field), '"'); /* the opening quote of the value */
+    if (!p)
+        return FALSE;
+    for (p++; *p && *p != '"' && n + 1 < cap; )
+        out[n++] = *p++;
+    out[n] = 0;
+    return n != 0;
+}
+
+/* pull the release label out of the JSON body and take the version out
+ * of it - the tag first, the title as the fallback (the owner's name
+ * now lives in the title, "EXStarHUB_mods vX.Y.Z"). A rate-limit body,
+ * an error page or a truncated read simply has nothing usable and
+ * stays silent */
+static void updReadTag(const char *buf)
+{
+    char tag[64];
+    wchar_t wtag[64];
+    const char *v;
+    int i, ok;
+
+    ok = updGrabStr(buf, "\"tag_name\"", tag, sizeof tag)
+         && updFindVer(tag) != NULL;
+    if (!ok && updGrabStr(buf, "\"name\"", tag, sizeof tag))
+        ok = updFindVer(tag) != NULL;
+    if (!ok)
+        return;                         /* no usable label: silence      */
+    v = updFindVer(tag);
+    for (i = 0; i < 62 && v[i]
+             && (v[i] == '.' || (v[i] >= '0' && v[i] <= '9')); i++)
+        wtag[i] = (wchar_t) (unsigned char) v[i];
+    wtag[i] = 0;
+    /* the API's "latest" is what the owner ships, so a version newer
+     * than this build IS the notice; equal, older or malformed stays
+     * silent */
+    if (updVerCmp(wtag, MANAGER_VERSION) > 0) {
+        wcsncpy(g_updVer, wtag, 47);
+        g_updVer[47] = 0;
+        InterlockedExchange(&g_updAvail, 1);
+    }
+}
+
+/* the check itself: bounded in every phase (connect/send/receive), so
+ * the thread can never outlive its start by more than a few seconds -
+ * and the UI never waits for any of it, it only receives the result */
+static DWORD WINAPI updThread(LPVOID pv)
+{
+    HINTERNET hi, hr;
+    DWORD tmo = 6000, got = 0, total = 0;
+    char buf[4096] = { 0 };
+
+    (void) pv;
+    hi = InternetOpenW(L"ExStarModManager " MANAGER_VERSION,
+                       INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+    if (hi) {
+        InternetSetOptionW(hi, INTERNET_OPTION_CONNECT_TIMEOUT, &tmo,
+                           sizeof tmo);
+        InternetSetOptionW(hi, INTERNET_OPTION_SEND_TIMEOUT, &tmo,
+                           sizeof tmo);
+        InternetSetOptionW(hi, INTERNET_OPTION_RECEIVE_TIMEOUT, &tmo,
+                           sizeof tmo);
+        hr = InternetOpenUrlW(hi, GH_API_URL,
+                              L"Accept: application/vnd.github+json\r\n",
+                              0,
+                              INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE
+                            | INTERNET_FLAG_NO_UI, 0);
+        if (hr) {
+            while (total + 1 < sizeof buf &&
+                   InternetReadFile(hr, buf + total,
+                                    (DWORD) (sizeof buf - 1 - total), &got) &&
+                   got > 0)
+                total += got;
+            InternetCloseHandle(hr);
+        }
+        InternetCloseHandle(hi);
+        buf[total] = 0;
+        updReadTag(buf);
+    }
+    /* the check is over whatever it found: leave the checking state and
+     * let the UI repaint the chip. A failed check stays silent - it
+     * simply resolves to the "Up to date" reading of silence */
+    InterlockedExchange(&g_updChecking, 0);
+    if (g_mainHwnd)
+        PostMessageW(g_mainHwnd, WM_UPD_CHECK, 0, 0);
+    return 0;
+}
+
+/* started from wWinMain after the window is up, and again on every
+ * status-chip click while no notice is up (the CLI never reaches it);
+ * no cache file, and a check in flight is never doubled */
+static void updCheckStart(void)
+{
+    HANDLE th;
+
+    /* the chip reads "Checking ..." from this instant until the thread
+     * reports back; a failed CreateThread must not strand that state */
+    InterlockedExchange(&g_updChecking, 1);
+    th = CreateThread(NULL, 0, updThread, NULL, 0, NULL);
+    if (th) {
+        CloseHandle(th);      /* the thread runs on; the handle is ours */
+        /* repaint at once: without this the chip would keep its
+         * previous face until the ambient timer's next tick */
+        if (g_mainHwnd)
+            InvalidateRect(g_mainHwnd, NULL, FALSE);
+    } else {
+        InterlockedExchange(&g_updChecking, 0);
+    }
+}
 
 static BOOL       g_zoomDrag;
 static const SliderDef g_zoomDef = {
@@ -6280,6 +6511,19 @@ static void navPaint(HWND h, HDC dc, RECT *rc)
             DrawTextW(dc, cnt, -1, &tr,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
+        /* the update dot: red with a halo, sitting exactly where the
+         * count chip sits on the other two rows (owner decision
+         * 2026-12-11) */
+        if (i == 2 && InterlockedCompareExchange(&g_updAvail, 0, 0)) {
+            RECT d = { r.right - U(16) - U(7), (r.top + r.bottom) / 2 - U(3),
+                       r.right - U(16), (r.top + r.bottom) / 2 + U(4) };
+
+            gpBegin(dc);
+            gpHalo(&d, (Gdiplus::REAL) U(4), C_ERR, (Gdiplus::REAL) U(6),
+                   AK(150));
+            gpDot(&d, C_ERR, AK(255));
+            gpEnd();
+        }
     }
 
     /* footer: hairline, breathing LED, version */
@@ -6961,9 +7205,13 @@ static void settingsLayout(HWND h, int w, int hh)
      * one that gives ground when the window is short - caption and button
      * are the least it can be - and at the smallest supported height the
      * diagnostics card loses its own footer margin instead of pushing the
-     * danger card out of the page. */
+     * danger card out of the page. The about card grows by the red cover's
+     * room while an update is out (owner decision 2026-12-11); with no
+     * update it is exactly the shipped height. */
     y = KPI_TOP;
-    SetRect(&g_setC[1], rx, y, rx + rcw, y + U(168));
+    SetRect(&g_setC[1], rx, y, rx + rcw,
+            y + U(168) + (InterlockedCompareExchange(&g_updAvail, 0, 0)
+                          ? U(64) : 0));
     y = g_setC[1].bottom + colGap;
     SetRect(&g_setC[4], rx, y, rx + rcw, y + U(156));
     y = g_setC[4].bottom + colGap;
@@ -7027,6 +7275,28 @@ static void settingsLayout(HWND h, int w, int hh)
     /* the GitHub row, the About card's footer */
     SetRect(&g_setGitR, g_setC[1].left + U(14), g_setC[1].bottom - U(20) - U(32),
             g_setC[1].right - U(14), g_setC[1].bottom - U(20));
+
+    /* the red update cover, between the license line and the GitHub row,
+     * and its button on the cover's right edge (zeroed when no notice) */
+    if (InterlockedCompareExchange(&g_updAvail, 0, 0)) {
+        int bw, bh = U(30);
+
+        dc = GetDC(g_pageArea[PAGE_ST]);
+        SelectObject(dc, g_font);
+        bw = textMeasW(dc, L"Get update") + U(28);
+        ReleaseDC(g_pageArea[PAGE_ST], dc);
+        SetRect(&g_setUpdR, g_setC[1].left + U(14),
+                g_setGitR.top - U(12) - U(54),
+                g_setC[1].right - U(14),
+                g_setGitR.top - U(12));
+        SetRect(&g_setUpdB, g_setUpdR.right - U(12) - bw,
+                (g_setUpdR.top + g_setUpdR.bottom) / 2 - bh / 2,
+                g_setUpdR.right - U(12),
+                (g_setUpdR.top + g_setUpdR.bottom) / 2 + bh / 2);
+    } else {
+        SetRect(&g_setUpdR, 0, 0, 0, 0);
+        SetRect(&g_setUpdB, 0, 0, 0, 0);
+    }
 }
 
 static void setCardHead(HDC dc, RECT *c, const wchar_t *title)
@@ -7180,7 +7450,10 @@ static void settingsPaint(HWND h, HDC dc, RECT *rc)
         SelectObject(dc, g_fontS);
         SetTextColor(dc, FK(C_TEXT2));
         SetRect(&r, g_setC[1].left + U(20), g_setC[1].top + U(68),
-                g_setC[1].right - U(18), g_setGitR.top - U(8));
+                g_setC[1].right - U(18),
+                (InterlockedCompareExchange(&g_updAvail, 0, 0)
+                 && g_setUpdR.bottom > g_setUpdR.top
+                 ? g_setUpdR.top : g_setGitR.top) - U(8));
         DrawTextW(dc, CAP3, -1, &r, DT_LEFT | DT_WORDBREAK);
 
         /* the project page, as a link should look: its own mark (drawn from
@@ -7225,6 +7498,67 @@ static void settingsPaint(HWND h, HDC dc, RECT *rc)
                 DeleteObject(p);
             }
         }
+    }
+
+    /* --- the update cover (only while a newer release is known) --------
+     * the first version's layout - LED, title, micro line, button - in
+     * red: attention, not information. It sits between the license line
+     * and the GitHub row; with no update the card is exactly as shipped */
+    if (InterlockedCompareExchange(&g_updAvail, 0, 0)
+        && g_setUpdR.bottom > g_setUpdR.top) {
+        wchar_t t1a[64], t1b[64], t2[160];
+        float hv = g_updBtnCtl.ha.cur;
+        RECT r, rr, d;
+        int w1;
+
+        swprintf(t1a, 64, L"Update available - ");
+        swprintf(t1b, 64, L"v%ls", g_updVer);
+        swprintf(t2, 160,
+                 L"you run " MANAGER_VERSION L" - one file, no installer");
+        gpBegin(dc);
+        gpRR(&g_setUpdR, (Gdiplus::REAL) U(9),
+             mix(C_CARD, C_ERR, 0.07f), AK(255),
+             mix(C_CARDLN, C_ERR, 0.40f), AK(255), 1.0f);
+        gpEnd();
+        SetRect(&d, g_setUpdR.left + U(12),
+                (g_setUpdR.top + g_setUpdR.bottom) / 2 - U(3),
+                g_setUpdR.left + U(12) + U(7),
+                (g_setUpdR.top + g_setUpdR.bottom) / 2 + U(4));
+        gpBegin(dc);
+        gpHalo(&d, (Gdiplus::REAL) U(4), C_ERR, (Gdiplus::REAL) U(6), AK(150));
+        gpDot(&d, C_ERR, AK(255));
+        gpEnd();
+        SetBkMode(dc, TRANSPARENT);
+        SelectObject(dc, g_fontV);
+        SetRect(&r, g_setUpdR.left + U(29), g_setUpdR.top + U(8),
+                g_setUpdB.left - U(12), g_setUpdR.top + U(26));
+        w1 = textMeasW(dc, t1a);
+        if (w1 <= r.right - r.left) {          /* the version keeps its red */
+            SetTextColor(dc, FK(C_TEXT));
+            rr = r;
+            DrawTextW(dc, t1a, -1, &rr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SetTextColor(dc, FK(RGB(255, 143, 143)));
+            OffsetRect(&rr, w1, 0);
+            DrawTextW(dc, t1b, -1, &rr, DT_LEFT | DT_VCENTER | DT_SINGLELINE
+                      | DT_END_ELLIPSIS);
+        } else {                               /* too tight: one line    */
+            wchar_t t1[128];
+
+            swprintf(t1, 128, L"%ls%ls", t1a, t1b);
+            SetTextColor(dc, FK(C_TEXT));
+            DrawTextW(dc, t1, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE
+                      | DT_END_ELLIPSIS);
+        }
+        SelectObject(dc, g_fontM);
+        SetTextColor(dc, FK(C_TEXT3));
+        SetRect(&r, g_setUpdR.left + U(29), g_setUpdR.top + U(28),
+                g_setUpdB.left - U(12), g_setUpdR.bottom - U(8));
+        DrawTextW(dc, t2, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE
+                  | DT_END_ELLIPSIS);
+        gpBegin(dc);
+        paintButton(dc, &g_setUpdB, L"Get update", hv, g_updBtnCtl.pa.cur,
+                    TRUE, g_uiOn, U(8));
+        gpEnd();
     }
 
     /* --- diagnostics --------------------------------------------------- */
@@ -7300,6 +7634,9 @@ static int settingsHit(HWND h, POINT pt)
         return 4;                                  /* support-log switch */
     if (PtInRect(&g_setRepR, pt))
         return 5;                                  /* save support report */
+    if (InterlockedCompareExchange(&g_updAvail, 0, 0)
+        && PtInRect(&g_setUpdB, pt))
+        return 7;                                  /* the cover button   */
     if (PtInRect(&g_setGitR, pt))
         return 6;                                  /* the project page   */
     if (PtInRect(&g_setBtn[0], pt))
@@ -7381,6 +7718,7 @@ static LRESULT CALLBACK pageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             float w4 = (hit == 4 && g_uiOn) ? 1.0f : 0.0f;
             float w5 = (hit == 5 && g_uiOn) ? 1.0f : 0.0f;
             float w6 = (hit == 6) ? 1.0f : 0.0f;
+            float w7 = (hit == 7 && g_uiOn) ? 1.0f : 0.0f;
 
             if (g_journalCtl.ha.cur != w2) {
                 animTo(&g_journalCtl.ha, w2, 140, EASE_OUT);
@@ -7402,6 +7740,10 @@ static LRESULT CALLBACK pageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
              * answers even while a job has the rest of the page disabled */
             if (g_gitCtl.ha.cur != w6) {
                 animTo(&g_gitCtl.ha, w6, 140, EASE_OUT);
+                dirty = TRUE;
+            }
+            if (g_updBtnCtl.ha.cur != w7) {
+                animTo(&g_updBtnCtl.ha, w7, 140, EASE_OUT);
                 dirty = TRUE;
             }
         }
@@ -7429,6 +7771,8 @@ static LRESULT CALLBACK pageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             animTo(&g_reportCtl.ha, 0.0f, 180, EASE_OUT);
         if (g_gitCtl.ha.cur > 0.0f)
             animTo(&g_gitCtl.ha, 0.0f, 180, EASE_OUT);
+        if (g_updBtnCtl.ha.cur > 0.0f)
+            animTo(&g_updBtnCtl.ha, 0.0f, 180, EASE_OUT);
         return 0;
     }
     case WM_SETCURSOR: {
@@ -7463,6 +7807,8 @@ static LRESULT CALLBACK pageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 animTo(&g_reportCtl.pa, 1.0f, 90, EASE_OUT);
             } else if (hit == 6) {
                 animTo(&g_gitCtl.pa, 1.0f, 90, EASE_OUT);
+            } else if (hit == 7) {
+                animTo(&g_updBtnCtl.pa, 1.0f, 90, EASE_OUT);
             } else {
                 animTo(&g_ctrls[g_modCount + hit].pa, 1.0f, 90, EASE_OUT);
             }
@@ -7547,6 +7893,16 @@ static LRESULT CALLBACK pageProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                                         SW_SHOWNORMAL) <= 32)
                 status(L"Could not open the project page in a browser: %ls",
                        GH_URL);
+            return 0;
+        }
+        if (hit == 7) {                   /* the update cover button     */
+            animTo(&g_updBtnCtl.pa, 0.0f, 150, EASE_OUT);
+            /* the releases page is hard-coded: nothing from the check
+             * response ever names a URL (see the update block above) */
+            if (g_uiOn &&
+                (INT_PTR) ShellExecuteW(h, L"open", GH_REL_URL, NULL, NULL,
+                                        SW_SHOWNORMAL) <= 32)
+                status(L"Could not open the releases page: %ls", GH_REL_URL);
             return 0;
         }
         if (hit >= 0 && hit <= 1) {
@@ -7683,7 +8039,8 @@ static void animTickAll(HWND hw)
 {
     ULONGLONG now = GetTickCount64();
     BOOL move = FALSE;
-    BOOL area = FALSE, nav = FALSE, kpi = FALSE, feed = FALSE, setp = FALSE;
+    BOOL area = FALSE, nav = FALSE, kpi = FALSE, feed = FALSE, setp = FALSE,
+         head = FALSE;
     int gi, i;
 
     for (gi = 0; gi < (int) (sizeof g_ctrls / sizeof g_ctrls[0]); gi++) {
@@ -7709,8 +8066,19 @@ static void animTickAll(HWND hw)
         BOOL m8 = animStep(&g_reportCtl.ha, now)
                   | animStep(&g_reportCtl.pa, now);
         BOOL m9 = animStep(&g_gitCtl.ha, now) | animStep(&g_gitCtl.pa, now);
+        BOOL m10 = animStep(&g_updCtl.ha, now);
+        BOOL m11 = animStep(&g_updBtnCtl.ha, now)
+                 | animStep(&g_updBtnCtl.pa, now);
 
         if (m1 || m2 || m3 || m4 || m5 || m6 || m7 || m8 || m9) {
+            move = TRUE;
+            setp = TRUE;
+        }
+        if (m10) {                     /* the header chip animates       */
+            move = TRUE;
+            head = TRUE;
+        }
+        if (m11) {                     /* the cover button animates      */
             move = TRUE;
             setp = TRUE;
         }
@@ -7782,6 +8150,13 @@ static void animTickAll(HWND hw)
         InvalidateRect(g_nav, NULL, FALSE);
     if (feed && g_mainHwnd)
         InvalidateRect(g_mainHwnd, &g_rFeed, FALSE);
+    if (head && g_mainHwnd) {
+        RECT rc;
+
+        GetClientRect(g_mainHwnd, &rc);
+        rc.bottom = PAGE_TOP;          /* the chip lives in that band only */
+        InvalidateRect(g_mainHwnd, &rc, FALSE);
+    }
     if (area || nav || kpi || setp)
         move = TRUE;
     if (!move) {
@@ -8319,14 +8694,17 @@ static void layoutMain(HWND hw, int cw, int ch)
     (void) hw;
 }
 
-/* one header chip: rounded pill on the wash, right-aligned stack */
+/* one header chip: rounded pill on the wash, right-aligned stack. The
+ * edge and the text colour are arguments: the notice face of the status
+ * chip carries a red edge and red-tinted text, every other face the
+ * stock grey; overlong text ellipsizes inside the pill */
 static void paintChip(HDC dc, RECT *r, COLORREF led, const wchar_t *txt,
-                      int ledA)
+                      int ledA, COLORREF bd, COLORREF tx)
 {
     RECT tr;
 
     gpBegin(dc);
-    gpRR(r, (Gdiplus::REAL) U(8), C_CHIP, AK(255), RGB(46, 46, 46), AK(255), 1.0f);
+    gpRR(r, (Gdiplus::REAL) U(8), C_CHIP, AK(255), bd, AK(255), 1.0f);
     if (led) {
         RECT d = { r->left + U(11), (r->top + r->bottom) / 2 - U(3),
                    r->left + U(11) + U(7), (r->top + r->bottom) / 2 + U(4) };
@@ -8337,54 +8715,89 @@ static void paintChip(HDC dc, RECT *r, COLORREF led, const wchar_t *txt,
     gpEnd();
     SetBkMode(dc, TRANSPARENT);
     SelectObject(dc, g_fontV);
-    SetTextColor(dc, FK(C_TEXT2));
+    SetTextColor(dc, FK(tx));
     SetRect(&tr, r->left + (led ? U(24) : U(12)), r->top,
             r->right - U(12), r->bottom);
-    DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(dc, txt, -1, &tr,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
-/* the .head of the mockup: h1 + sub left, three live chips right */
+/* the .head of the mockup: h1 + sub left, live chips right. The app
+ * stamp chip is gone for good (owner decision 2026-12-11: the header is
+ * exactly [status] [active] [Ready]); the status chip is permanent, and
+ * while a notice is up the whole pill opens the releases page */
 static void paintHeader(HWND hw, HDC dc, RECT *rc)
 {
-    wchar_t txt[3][96];
+    wchar_t txt[2][96];
     RECT r;
     int x, i, on = 0, cy = U(24), hh = U(27);
-    int chipW[3];
+    int chipW[2];
     HDC m;
     ULONGLONG tick = GetTickCount64();
-    static const COLORREF tone[3] = { C_OK, C_WARN, C_ERR };
 
     for (i = 0; i < g_modCount; i++)
         if (g_modOn[i])
             on++;
 
     /* chip texts measured with the same font the chip draws */
-    if (g_stamp[0])
-        swprintf(txt[0], 96, L"app %ls", g_stamp);
-    else if (g_prod[0])
-        swprintf(txt[0], 96, L"app %ls", g_prod);
-    else
-        wcsncpy(txt[0], L"app not found", 95);
-    swprintf(txt[1], 96, L"%d / %d active", on, g_modCount);
-    wcsncpy(txt[2], g_busy ? L"Working" : L"Ready", 95);
+    swprintf(txt[0], 96, L"%d / %d active", on, g_modCount);
+    wcsncpy(txt[1], g_busy ? L"Working" : L"Ready", 95);
 
     m = GetDC(hw);
     SelectObject(m, g_fontV);
-    for (i = 0; i < 3; i++)   /* chips with a LED need its room as well */
-        chipW[i] = textMeasW(m, txt[i]) + U(24)
-                   + ((i == 0 || i == 2) ? U(14) : U(0));
+    chipW[0] = textMeasW(m, txt[0]) + U(24);            /* no LED       */
+    chipW[1] = textMeasW(m, txt[1]) + U(24) + U(14);   /* LED chip     */
     ReleaseDC(hw, m);
 
     x = rc->right - U(44);
-    for (i = 2; i >= 0; i--) {
-        SetRect(&r, x - chipW[i], cy, x, cy + hh);
-        g_chip[i] = r;
-        x = r.left - U(8);
+    SetRect(&r, x - chipW[1], cy, x, cy + hh);          /* Ready/Working */
+    g_chip[1] = r;
+    x = r.left - U(8);
+    SetRect(&r, x - chipW[0], cy, x, cy + hh);          /* active count  */
+    g_chip[0] = r;
+    x = r.left - U(8);
+
+    paintChip(dc, &g_chip[0], 0, txt[0], 0, RGB(46, 46, 46), C_TEXT2);
+    paintChip(dc, &g_chip[1], g_busy ? C_ACCENT : C_OK, txt[1],
+              g_busy ? (((tick / 400) % 2) ? 255 : 70) : 255,
+              RGB(46, 46, 46), C_TEXT2);
+
+    /* the status chip is permanent (owner decision 2026-12-11): while a
+     * check runs it says so, then it reads "Up to date" - or the red
+     * notice, whose whole pill opens the releases page (hard-coded, see
+     * the WM_LBUTTONUP case) */
+    {   wchar_t ut[96];
+        float hv = g_updCtl.ha.cur;
+        int uw, st = updState();
+        COLORREF led, bd, tx;
+
+        if (st == 2) {
+            swprintf(ut, 96, L"Update available - v%ls", g_updVer);
+            led = C_ERR;
+            bd = mix(mix(C_CHIP, C_ERR, 0.45f), C_ERR, hv);
+            tx = mix(RGB(255, 180, 180), RGB(255, 201, 201), hv);
+        } else if (st == 1) {
+            swprintf(ut, 96, L"Checking ...");
+            led = C_ACCENT;
+            bd = mix(RGB(46, 46, 46), C_HILN, hv);
+            tx = C_TEXT2;
+        } else {
+            swprintf(ut, 96, L"Up to date - v" MANAGER_VERSION);
+            led = C_OK;
+            bd = mix(RGB(46, 46, 46), C_HILN, hv);
+            tx = C_TEXT2;
+        }
+        m = GetDC(hw);
+        SelectObject(m, g_fontV);
+        uw = textMeasW(m, ut) + U(24) + U(14);          /* LED chip     */
+        ReleaseDC(hw, m);
+        /* an absurd tag can never push the pill past the sidebar: the
+         * header band is the budget and the text clips inside it */
+        if (uw > x - SB_W - U(30))
+            uw = x - SB_W - U(30);
+        SetRect(&g_chip[2], x - uw, cy, x, cy + hh);
+        paintChip(dc, &g_chip[2], led, ut, 255, bd, tx);
     }
-    paintChip(dc, &g_chip[0], tone[g_verTone % 3], txt[0], 255);
-    paintChip(dc, &g_chip[1], 0, txt[1], 0);
-    paintChip(dc, &g_chip[2], g_busy ? C_ACCENT : C_OK, txt[2],
-              g_busy ? (((tick / 400) % 2) ? 255 : 70) : 255);
 
     /* h1: EXStar white + Hub accent, sub line below */
     SetBkMode(dc, TRANSPARENT);
@@ -8597,6 +9010,16 @@ static LRESULT CALLBACK wndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
             g_gitCtl.idx  = -1;
             animAt(&g_gitCtl.ha, 0.0f);
             animAt(&g_gitCtl.pa, 0.0f);
+            memset(&g_updCtl, 0, sizeof g_updCtl);
+            g_updCtl.kind = CKIND_BUTTON;
+            g_updCtl.idx  = -1;
+            animAt(&g_updCtl.ha, 0.0f);
+            animAt(&g_updCtl.pa, 0.0f);
+            memset(&g_updBtnCtl, 0, sizeof g_updBtnCtl);
+            g_updBtnCtl.kind = CKIND_BUTTON;
+            g_updBtnCtl.idx  = -1;
+            animAt(&g_updBtnCtl.ha, 0.0f);
+            animAt(&g_updBtnCtl.pa, 0.0f);
             /* the knob shows the state of [host] log; refreshChecks() reads
              * it below, once the application folder is settled */
             animAt(&g_diagSwA, 0.0f);
@@ -8645,6 +9068,20 @@ static LRESULT CALLBACK wndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
             wchar_t d[MAX_PATH];
             a2w(DEFAULT_APP_DIR, d, MAX_PATH);
             SetWindowTextW(g_edApp, d);
+        }
+
+        /* QA hook: EXSM_DEV_UPD=<ver> paints the update-notice state
+         * (chip, red cover, nav dot) without waiting for a real release -
+         * mirrors EXSM_DEV_PAGE below. Set before the layout runs so the
+         * grown About card is measured on the first paint. */
+        {   wchar_t dv[48];
+            DWORD dn;
+
+            dn = GetEnvironmentVariableW(L"EXSM_DEV_UPD", dv, 48);
+            if (dn > 0 && dn < 48 && dv[0]) {   /* a complete, non-empty copy */
+                wcsncpy(g_updVer, dv, 47);
+                InterlockedExchange(&g_updAvail, 1);
+            }
         }
 
         layoutMain(hw, cw, ch);
@@ -8736,6 +9173,17 @@ static LRESULT CALLBACK wndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
 
         pt.x = (short) LOWORD(lp);
         pt.y = (short) HIWORD(lp);
+        /* every new press clears a stale chip press: a press abandoned
+         * outside the window (no capture, and a leave that was never
+         * armed) must not arm the chip's release */
+        g_updPress = FALSE;
+        /* the status chip presses on this window; no capture is taken,
+         * so dragging off the pill before release cancels the click */
+        if (PtInRect(&g_chip[2], pt)) {
+            g_updPress = TRUE;   /* the release decides; the pill has no
+                                  * press state to draw (paintChip) */
+            return 0;
+        }
         if (g_feedTrack.right && PtInRect(&g_feedThumb, pt)) {
             g_feedDrag = 1;
             g_feedGrab = pt.y - g_feedThumb.top;
@@ -8770,18 +9218,77 @@ static LRESULT CALLBACK wndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hw, &g_rFeed, FALSE);
             return 0;
         }
+        /* the status chip: its hover tint lives on this window (no child
+         * covers the header band), tracked like every other hover */
+        {   POINT pt;
+            float want = 0.0f;
+            TRACKMOUSEEVENT tme = { sizeof tme, TME_LEAVE, hw, 0 };
+
+            pt.x = (short) LOWORD(lp);
+            pt.y = (short) HIWORD(lp);
+            if (PtInRect(&g_chip[2], pt))
+                want = 1.0f;
+            if (g_updCtl.ha.cur != want) {
+                animTo(&g_updCtl.ha, want, 140, EASE_OUT);
+                InvalidateRect(hw, NULL, FALSE);
+            }
+            TrackMouseEvent(&tme);
+        }
         return DefWindowProcW(hw, msg, wp, lp);
-    case WM_LBUTTONUP:
+    case WM_MOUSELEAVE:
+        g_updPress = FALSE;        /* the cursor left mid-press: cancel  */
+        if (g_updCtl.ha.cur > 0.0f)
+            animTo(&g_updCtl.ha, 0.0f, 180, EASE_OUT);
+        return 0;
+    case WM_LBUTTONUP: {
+        POINT pt;
+
+        pt.x = (short) LOWORD(lp);
+        pt.y = (short) HIWORD(lp);
         if (g_feedDrag) {
             g_feedDrag = 0;
             if (GetCapture() == hw)
                 ReleaseCapture();
             return 0;
         }
+        if (g_updPress) {          /* a press that started on the chip  */
+            g_updPress = FALSE;
+            if (PtInRect(&g_chip[2], pt)) {
+                /* by state (owner decision 2026-12-11): the notice opens
+                 * the releases page - hard-coded, a URL from the check
+                 * response is never opened; otherwise the pill re-runs
+                 * the check. Mid-check the press is ignored. */
+                int st = updState();
+
+                if (st == 2) {
+                    if ((INT_PTR) ShellExecuteW(hw, L"open", GH_REL_URL,
+                                                NULL, NULL,
+                                                SW_SHOWNORMAL) <= 32)
+                        status(L"Could not open the releases page: %ls",
+                               GH_REL_URL);
+                } else if (st == 0) {
+                    updCheckStart();   /* repaints through the helper */
+                }
+            }
+            return 0;
+        }
         return DefWindowProcW(hw, msg, wp, lp);
+    }
     case WM_CAPTURECHANGED:
         g_feedDrag = 0;
         return DefWindowProcW(hw, msg, wp, lp);
+    case WM_SETCURSOR: {
+        POINT pt;
+
+        GetCursorPos(&pt);
+        ScreenToClient(hw, &pt);
+        if (LOWORD(lp) == HTCLIENT && updState() != 1 &&
+            PtInRect(&g_chip[2], pt)) {
+            SetCursor(LoadCursor(NULL, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    }
     case WM_COMMAND: {
         int id = LOWORD(wp);
 
@@ -8925,6 +9432,23 @@ static LRESULT CALLBACK wndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
         if (g_pageArea[PAGE_SC] && IsWindowVisible(g_pageArea[PAGE_SC]))
             InvalidateRect(g_pageArea[PAGE_SC], NULL, TRUE);
         return 0;
+    case WM_UPD_CHECK: {        /* a release check returned (start or re-check) */
+        /* the About card grows when the notice appears: re-flow the
+         * Settings page the way a resize would, then show all three
+         * surfaces - the header chip, the nav dot and the red cover */
+        if (g_pageArea[PAGE_ST]) {
+            RECT rc;
+
+            GetClientRect(g_pageArea[PAGE_ST], &rc);
+            settingsLayout(g_pageArea[PAGE_ST], rc.right, rc.bottom);
+        }
+        InvalidateRect(hw, NULL, FALSE);
+        if (g_nav)
+            InvalidateRect(g_nav, NULL, FALSE);
+        if (g_pageArea[PAGE_ST])
+            InvalidateRect(g_pageArea[PAGE_ST], NULL, TRUE);
+        return 0;
+    }
     case WM_SC_TASK: {          /* a scanner write action reported back */
         ScTaskRes *res = (ScTaskRes *) wp;
 
@@ -8975,6 +9499,11 @@ static LRESULT CALLBACK wndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
         KillTimer(hw, AMBIENT_TIMER);
         g_ambientOn = FALSE;
         scanPollStop();
+        /* the update thread may still be inside WinINet: it writes only
+         * process-local state and posts to this window, so dropping the
+         * handle keeps its PostMessage guard honest - no disk barrier is
+         * needed for a thread that never touches the disk */
+        g_mainHwnd = NULL;
         PostQuitMessage(0);
         return 0;
     }
@@ -13815,6 +14344,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int show)
     }
     ShowWindow(hw, show);
     UpdateWindow(hw);
+    /* the one release check of this start: a background thread, the UI
+     * never waits for it and any failure stays silent (see updThread) */
+    updCheckStart();
 
     while (GetMessageW(&msg, NULL, 0, 0)) {
         TranslateMessage(&msg);

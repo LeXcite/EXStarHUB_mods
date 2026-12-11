@@ -162,6 +162,19 @@ host and all modules are embedded as resources):
   journal - and selects it in Explorer. That file is what a bug report
   should carry; it holds no scan data, project names or account
   details.
+* **Update check**: the header status chip is permanent: *Checking ...*
+  while the one-per-start HTTPS GET to this project's releases API
+  (`api.github.com`, unauthenticated) runs, then *Up to date - v…* or
+  *Update available - v…*. Clicking the chip re-runs the check, or
+  opens the releases page while a notice is up; a red cover in
+  *Settings > About* and a red dot on the *Settings* nav row mark a
+  notice the same way. The check reads the release name -
+  `EXStarHUB_mods vX.Y.Z`, the project's release-naming rule, or a
+  bare `vX.Y.Z` tag - so a release published under any other form
+  stays invisible. A URL from the response is never opened, and
+  nothing is downloaded or installed - an update is a new single-file
+  exe you run yourself. Offline, rate-limited or a malformed response
+  resolves the chip to *Up to date*; a failed check is never logged.
 * **CLI**:
 
 ```text

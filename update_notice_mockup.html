@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<!--
+  ExStarModManager - update notice, CHOSEN design.  Date: 2026-12-11.
+  Status: APPROVED and implemented in src/manager.c (update block after
+  GH_LABEL).  The switcher below only previews the states.
+
+  Decision 1 - the header chip row
+    The status chip is PERMANENT (owner decision 2026-12-11, morning):
+    while the check runs it reads "Checking ..."; with no update it
+    reads "Up to date - vX.X.X" (green LED); with a newer release
+    "Update available - vX.X.X" (red edge, red LED). Clicking it
+    re-runs the check, or opens the releases page while a notice is
+    up. The app stamp chip is removed ENTIRELY (owner decision
+    2026-12-11) - it is gone in every state.
+
+  Decision 2 - the About card on Settings
+    The first version's layout (the owner liked it): a tinted cover
+    between the license line and the project-page row - LED, "Update
+    available - vX.X.X", a micro line (what you run, one file no
+    installer) and a "Get update" button. The one
+    change: the cover is RED while an update is out, not accent blue -
+    attention, not information. The Settings nav dot turns red with it.
+    With no update the card is exactly as shipped today.
+
+  States (switch below)
+    available  red status chip + red cover + red nav dot
+    no update  status chip reads "Up to date - v0.11.0", nothing else
+    checking   status chip reads "Checking ..."; offline fails the same
+               way and resolves to "Up to date"
+
+  Behaviour as implemented (owner decisions of 2026-12-11)
+    source    GET https://api.github.com/repos/LeXcite/EXStarHUB_mods/releases/latest
+              (public repo, unauthenticated; the only request that
+              leaves for the internet)
+    compare   tag_name minus the leading "v" vs MANAGER_VERSION;
+              newer -> notice, equal or malformed -> silence
+    cadence   one check per app start, plus one per chip click while
+              no notice is up; no cache file
+    thread    background worker; the UI never waits for the network
+    action    the chip opens the HARD-CODED project releases page
+              while a notice is up and re-runs the check otherwise;
+              the cover's button always opens the releases page; a URL
+              from the response is never opened
+    install   none - the update is a new single-file exe the owner
+              downloads and runs; the manager never fetches or writes it
+    toggle    none (owner decision: default-on, no Settings switch);
+              the single outbound request is documented in the README
+    qa        EXSM_DEV_UPD=<ver> env var paints the notice state
+              without a real release (mirrors EXSM_DEV_PAGE)
+
+  Design contract (mirrors scanner_ui_mockup.html / src/manager.c at 1.0x)
+    palette   C_BG #1b1b1b · C_SIDE #171717 · C_SIDELN #242424
+              C_CARD #262626 · C_CARDLN #3d3d3d · C_HILN #4c4c4c
+              text #f5f5f5/#9b9b9b/#6e6e6e · chip #242424 · nav chip
+              #2c2c2c · journal #151515/#2a2a2a/#c9c9c9/#5f5f5f
+              accent #4cc2ff · gradient #4cc2ff->#7d8bff->#a855f7
+              OK #7ad571 · WARN #f2c55e · ERR #ff7a7a
+    geometry  sidebar 216 · header 78 · KPI row top 26 / height 96 /
+              gap 12 · page pad 30 · card gap 12 · radius 14 cards /
+              8 chips / 9 pills · footer hairline bottom-52, LED 7px at
+              (22, bottom-36) breathing, version text 11px at x=36
+    fonts     Segoe UI 11/12/13/14/23/26 px · Consolas 11 journal/paths
+    idioms    letter-spaced caps · LED dot with halo · link row with
+              hover tint + underline · nav count chip · ON/OFF caps
+
+  The control panel (bottom-left) is a MOCKUP control, not part of the
+  app. Machine values follow the owner's box: 6/6 active, app file
+  stamp 3.1.49 (KPI tile); the examples run manager v0.11.0 against a
+  candidate v0.12.0.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ExStarModManager - update notice (chosen design)</title>
+<style>
+:root{
+  --bg:#1b1b1b; --side:#171717; --sideln:#242424;
+  --card:#262626; --ln:#3d3d3d; --hiln:#4c4c4c;
+  --t1:#f5f5f5; --t2:#9b9b9b; --t3:#6e6e6e;
+  --chip:#242424; --chipln:#2e2e2e; --navchip:#2c2c2c; --pill:#232323;
+  --field:#212121;
+  --log:#151515; --logln:#2a2a2a; --logtx:#c9c9c9; --logts:#5f5f5f;
+  --acc:#4cc2ff; --g1:#4cc2ff; --g2:#7d8bff; --g3:#a855f7;
+  --ok:#7ad571; --warn:#f2c55e; --err:#ff7a7a;
+  --grad:linear-gradient(90deg,var(--g1),var(--g2),var(--g3));
+  --gradv:linear-gradient(180deg,var(--g1),var(--g2),var(--g3));
+  --sb:216px; --head:78px;
+}
+*{box-sizing:border-box; margin:0; padding:0}
+html,body{height:100%}
+body{
+  background:var(--bg); color:var(--t1);
+  font:400 12px/1.45 "Segoe UI","Segoe UI Variable Text",sans-serif;
+  overflow:hidden; min-width:820px;
+  -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
+}
+/* graceful narrowing: the design target is ~1200 px; the override block
+   lives at the end of the stylesheet so its rules win (same specificity
+   as the base rules, later source order) - the app itself is not
+   affected, this is mockup chrome only */
+::selection{background:rgba(76,194,255,.35)}
+::-webkit-scrollbar{width:8px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:#3d3d3d; border-radius:4px}
+::-webkit-scrollbar-thumb:hover{background:#4c4c4c}
+
+/* ---------- sidebar ---------- */
+aside{
+  position:fixed; inset:0 auto 0 0; width:var(--sb);
+  background:var(--side); border-right:1px solid var(--sideln);
+  padding:19px 0 0; z-index:4;
+}
+.wm{padding:0 8px 0 22px; font-size:14px; font-weight:600; letter-spacing:.1px}
+.wm i{font-style:normal; color:var(--acc)}
+.wm-sub{padding:2px 8px 0 22px; font-size:10px; color:#797979; letter-spacing:1px}
+nav{margin-top:calc(var(--head) - 19px - 37px)}
+.navrow{
+  position:relative; height:38px; margin:0 8px 4px 0; border-radius:9px;
+  display:flex; align-items:center; padding:0 54px 0 16px;
+  font-size:13px; color:var(--t3); cursor:pointer; transition:background .14s,color .14s;
+}
+.navrow:hover{background:#1f1f1f}
+.navrow .cnt{
+  position:absolute; right:13px; top:50%; transform:translateY(-50%);
+  min-width:34px; text-align:center;
+  font-size:11px; font-weight:600; color:#969696; letter-spacing:.4px;
+  background:var(--navchip); border-radius:9px; padding:2px 7px; line-height:15px;
+}
+.navrow.sel{background:#232323; color:var(--t1); font-weight:600}
+.navrow.sel .cnt{color:var(--acc)}
+.navrow.sel::before{
+  content:""; position:absolute; left:-8px; top:9px; width:3px; height:20px;
+  border-radius:2px; background:var(--gradv);
+}
+/* the nav dot: red with the notice, red halo like every other LED */
+.navdot{
+  position:absolute; right:16px; top:50%; transform:translateY(-50%);
+  width:7px; height:7px; border-radius:50%; background:var(--err);
+  box-shadow:0 0 6px 2px rgba(255,122,122,.5); display:none;
+}
+body.st-avail .navdot{display:block}
+
+/* footer: hairline + breathing lamp + version, exactly as shipped */
+.foot{position:absolute; left:0; right:0; bottom:0; height:52px}
+.foot .hair{position:absolute; left:12px; right:12px; top:0; height:1px; background:#222}
+.foot .lamp{
+  position:absolute; left:22px; bottom:29px; width:7px; height:7px; border-radius:50%;
+  background:var(--ok); box-shadow:0 0 7px 2px rgba(122,213,113,.45);
+  animation:breathe 3.4s linear infinite;
+}
+@keyframes breathe{0%,76%{opacity:1}77%,88%{opacity:.25}89%,100%{opacity:1}}
+.foot .ver{position:absolute; left:36px; right:8px; bottom:24px; font-size:11px; color:#6e6e6e}
+
+/* ---------- header ---------- */
+header{position:fixed; inset:0 0 auto var(--sb); height:var(--head); z-index:5}
+header .hair{position:absolute; left:0; right:0; bottom:0; height:1px; background:#2b2b2b}
+.h1{position:absolute; left:30px; top:13px; font-size:26px; font-weight:600; line-height:33px}
+.h1 i{font-style:normal; color:var(--acc)}
+.hsub{position:absolute; left:31px; top:46px; font-size:12px; color:var(--t3); letter-spacing:1px}
+.chips{position:absolute; right:44px; top:24px; display:flex; gap:8px}
+.chip{
+  height:27px; display:flex; align-items:center; gap:8px; padding:0 12px;
+  background:var(--chip); border:1px solid var(--chipln); border-radius:8px;
+  font-size:11px; font-weight:600; color:var(--t2); white-space:nowrap;
+}
+.chip.led{padding-left:11px; gap:6px}
+.dot{width:7px; height:7px; border-radius:50%; background:var(--ok); flex:none}
+.halo{box-shadow:0 0 6px 2px rgba(122,213,113,.5)}
+.halo.err{box-shadow:0 0 6px 2px rgba(255,122,122,.5)}
+
+/* the status chip is permanent (owner decision 2026-12-11): "Checking
+   ..." while the check runs, "Up to date - vX.X.X" with no update, the
+   red notice with one. A click re-runs the check, or opens the releases
+   page while a notice is up */
+.chip.updchip{display:flex; cursor:pointer; transition:border-color .14s, color .14s}
+.chip.updchip .dot{background:var(--ok); box-shadow:0 0 6px 2px rgba(122,213,113,.5)}
+.chip.updchip .t{display:none}
+body.st-check .chip.updchip .dot{background:var(--acc); box-shadow:0 0 6px 2px rgba(76,194,255,.5)}
+body.st-none .chip.updchip .dot{background:var(--ok); box-shadow:0 0 6px 2px rgba(122,213,113,.5)}
+body.st-avail .chip.updchip .dot{background:var(--err); box-shadow:0 0 6px 2px rgba(255,122,122,.5)}
+body.st-avail .chip.updchip{border-color:rgba(255,122,122,.45); color:#ffb4b4}
+body.st-check .chip.updchip .t-check,
+body.st-none .chip.updchip .t-none,
+body.st-avail .chip.updchip .t-avail{display:inline}
+.chip.updchip:hover{border-color:#4c4c4c; color:var(--t2)}
+body.st-avail .chip.updchip:hover{border-color:var(--err); color:#ffc9c9}
+
+/* ---------- page ---------- */
+main{position:fixed; left:var(--sb); right:0; top:var(--head); bottom:0; overflow-y:auto; overflow-x:hidden}
+.pad{padding:26px 30px 118px}
+.pg{display:none}
+body.pg-if #pgIf{display:block}
+body.pg-st #pgSet{display:block}
+
+/* KPI */
+.kpis{display:grid; grid-template-columns:repeat(3,1fr); gap:12px; height:96px}
+.kpi{
+  position:relative; background:var(--card); border:1px solid var(--ln);
+  border-radius:14px; box-shadow:0 2px 10px rgba(0,0,0,.35); overflow:hidden;
+  transition:border-color .14s, box-shadow .14s; padding:14px 18px 13px;
+}
+.kpi:hover{border-color:var(--hiln); box-shadow:0 8px 26px rgba(0,0,0,.55)}
+.klab{font-size:11px; font-weight:600; letter-spacing:2px; color:var(--t3)}
+.kval{font-size:23px; font-weight:600; line-height:30px; margin-top:2px}
+.kval small{font-size:15px; font-weight:400; color:var(--t3)}
+.ksub{
+  position:absolute; left:18px; right:14px; bottom:13px;
+  font-size:12px; color:var(--t2); display:flex; align-items:center; gap:7px;
+  white-space:nowrap; overflow:hidden;
+}
+.kbar{position:absolute; left:18px; right:18px; bottom:15px; height:4px; background:#333; border-radius:2px; overflow:hidden}
+.kbar i{display:block; height:100%; width:100%; background:var(--grad); border-radius:2px}
+.shimmer::after{
+  content:""; position:absolute; inset:0; pointer-events:none;
+  background:linear-gradient(105deg,transparent 30%,rgba(255,255,255,.055) 48%,transparent 66%);
+  background-size:260% 100%; animation:sh 1.8s linear infinite;
+}
+@keyframes sh{from{background-position:130% 0}to{background-position:-130% 0}}
+
+.seclab{display:flex; align-items:center; gap:12px; margin:22px 0 12px}
+.seclab b{font-size:11px; font-weight:600; letter-spacing:2px; color:var(--t3)}
+.seclab i{flex:1; height:1px; background:linear-gradient(90deg,#3c3c3c,rgba(60,60,60,0))}
+
+/* module cards */
+.grid{display:grid; grid-template-columns:1fr 1fr; gap:12px}
+.card{
+  position:relative; background:var(--card); border:1px solid var(--ln);
+  border-radius:14px; box-shadow:0 2px 10px rgba(0,0,0,.35);
+  padding:15px 18px 14px; transition:border-color .14s, box-shadow .14s;
+}
+.card:hover{border-color:var(--hiln); box-shadow:0 8px 26px rgba(0,0,0,.55)}
+.card .stripe{
+  position:absolute; left:0; top:14px; bottom:14px; width:3px; border-radius:2px;
+  background:var(--gradv); opacity:0; transition:opacity .2s;
+}
+.card.on .stripe{opacity:1}
+.chead{display:flex; align-items:center; gap:8px}
+.ctitle{font-size:14px; font-weight:600}
+.vchip{font-size:11px; color:var(--t3); background:var(--navchip); border-radius:6px; padding:2px 7px; line-height:15px; letter-spacing:.3px}
+.chead .spacer{flex:1}
+.state{font-size:11px; font-weight:600; letter-spacing:1px; color:var(--t3)}
+.card.on .state{color:var(--acc)}
+.cdesc{margin-top:3px; font-size:12px; color:var(--t2)}
+.sw{width:36px; height:20px; border-radius:10px; background:#3a3a3a; cursor:pointer; position:relative; transition:background .18s; flex:none; margin-left:12px}
+.sw i{position:absolute; left:2px; top:2px; width:16px; height:16px; border-radius:50%; background:#9d9d9d; transition:transform .18s cubic-bezier(.3,.7,.4,1), background .18s}
+.sw.on{background:linear-gradient(90deg,#3fa9e0,#6a78e8)}
+.sw.on i{transform:translateX(16px); background:#fff}
+.pills{display:flex; gap:6px; flex-wrap:wrap; margin-top:11px}
+.pill{
+  font-size:11px; font-weight:600; letter-spacing:.6px; color:var(--t2);
+  background:var(--pill); border:1px solid #2f2f2f; border-radius:9px;
+  padding:3px 11px; cursor:pointer; user-select:none; transition:all .14s;
+}
+.pill:hover{border-color:var(--hiln); color:var(--t1)}
+.pill.sel{background:rgba(76,194,255,.12); border-color:var(--acc); color:#ebf6ff}
+.pcap{font-size:10px; font-weight:600; letter-spacing:1px; color:var(--t3); margin-top:12px}
+.srow{display:flex; align-items:center; gap:12px; margin-top:11px}
+.srow .cap{width:34px; flex:none; text-align:right; font-size:11px; font-weight:600; letter-spacing:1px; color:var(--t3)}
+.srow .val{width:44px; flex:none; font-size:12px; color:var(--t1); font-variant-numeric:tabular-nums}
+.rail{position:relative; flex:1; height:14px; display:flex; align-items:center}
+input[type=range]{
+  -webkit-appearance:none; appearance:none; width:100%; height:4px; border-radius:2px;
+  background:#333; background-image:var(--grad); background-size:60% 100%;
+  background-repeat:no-repeat; outline:none; cursor:pointer;
+}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none; width:12px; height:12px; border-radius:50%; background:#f5f5f5; box-shadow:0 1px 4px rgba(0,0,0,.6)}
+
+/* buttons */
+.btn{font:600 11px "Segoe UI"; color:var(--t2); background:var(--chip); border:1px solid var(--chipln); border-radius:8px; padding:5px 12px; cursor:pointer; transition:all .14s}
+.btn:hover{border-color:var(--hiln); color:var(--t1)}
+.btn:active{transform:translateY(1px)}
+.btn.wide{width:100%; height:40px; font-size:12px}
+.btn.dngr{color:#ffb4b4; border-color:rgba(255,122,122,.45); background:rgba(255,122,122,.06)}
+.btn.dngr:hover{border-color:var(--err); color:#ffc9c9}
+.btn.red{color:#ffb4b4; border-color:rgba(255,122,122,.55); background:rgba(255,122,122,.10)}
+.btn.red:hover{border-color:var(--err); color:#ffc9c9; background:rgba(255,122,122,.16)}
+
+/* journal */
+.journal{
+  position:fixed; left:calc(var(--sb) + 30px); right:30px; bottom:14px; height:82px;
+  background:var(--log); border:1px solid var(--logln); border-radius:10px;
+  padding:8px 12px; overflow-y:auto; font-family:Consolas,"Cascadia Mono",monospace;
+  font-size:11px; line-height:15px; color:var(--logtx); z-index:6;
+}
+.jrow{display:flex; align-items:center; gap:8px; height:20px; white-space:nowrap; overflow:hidden}
+.jrow .ts{color:var(--logts); margin-right:2px}
+.jrow .dot{width:6px; height:6px}
+.jrow .acc{color:var(--acc)} .jrow .ok{color:var(--ok)} .jrow .warn{color:var(--warn)}
+
+/* ---------- settings page ---------- */
+.cols{display:grid; grid-template-columns:58fr 42fr; gap:12px; align-items:start}
+.col{display:flex; flex-direction:column; gap:12px}
+.card.app{min-height:214px}
+.card.beh{min-height:160px}
+.chead2{font-size:14px; font-weight:600; margin-bottom:10px}
+.ccap{font-size:12px; color:var(--t2)}
+.micro{font-size:11px; color:var(--t3)}
+.fieldrow{display:flex; gap:10px; margin-top:12px}
+.well{
+  flex:1; height:40px; background:var(--field); border:1px solid #343434; border-radius:9px;
+  display:flex; align-items:center; padding:0 12px; font-size:12px; color:var(--t1);
+  font-family:Consolas,"Cascadia Mono",monospace; overflow:hidden; white-space:nowrap; text-overflow:ellipsis;
+}
+.infoline{display:flex; align-items:center; gap:8px; margin-top:12px; font-size:11px; color:var(--t3)}
+.labrow{display:flex; align-items:center; gap:10px; margin-top:12px}
+.labrow b{font-size:13px; font-weight:600}
+.labrow .spacer{flex:1}
+.srow2{display:flex; align-items:center; gap:12px; margin-top:14px}
+.srow2 .cap{width:58px; flex:none; text-align:right; font-size:11px; font-weight:600; letter-spacing:1px; color:var(--t3)}
+.srow2 .val{width:44px; flex:none; font-size:12px; color:var(--t1); font-variant-numeric:tabular-nums}
+.srow2 input[type=range]{background-size:33% 100%}
+
+.card.about{min-height:168px}
+.about .ver{font-size:13px; color:var(--t1); margin-top:2px}
+.about .lic{font-size:12px; color:var(--t2); margin-top:6px; max-width:46ch}
+
+/* the red cover: the first version's layout, red while an update is out */
+.updstrip{
+  display:none; align-items:center; gap:10px; margin-top:12px;
+  border:1px solid rgba(255,122,122,.4); background:rgba(255,122,122,.07);
+  border-radius:9px; padding:8px 10px 8px 12px;
+}
+body.st-avail .updstrip{display:flex}
+.updstrip .txt{flex:1; min-width:0}
+.updstrip .t1{font-size:12px; font-weight:600; color:var(--t1)}
+.updstrip .t1 b{color:#ff8f8f; font-weight:600}
+.updstrip .t2{font-size:11px; color:var(--t3); margin-top:1px}
+
+/* the project-page row, exactly as shipped today */
+.ghrow{
+  display:flex; align-items:center; gap:10px; margin-top:14px; border-radius:8px;
+  padding:6px 8px; margin-left:-8px; margin-right:-8px; cursor:pointer; transition:background .14s;
+}
+.ghrow:hover{background:rgba(64,64,64,.35)}
+.ghrow svg{width:20px; height:20px; fill:#b9d9ec; flex:none}
+.ghrow span{font-family:Consolas,"Cascadia Mono",monospace; font-size:11px; color:#a8cde2; border-bottom:1px solid transparent}
+.ghrow:hover span{color:#cfe8f7; border-bottom-color:#cfe8f7}
+
+.card.diag{min-height:156px}
+.diag .stline{font-family:Consolas,"Cascadia Mono",monospace; font-size:11px; color:var(--t3); margin-top:10px}
+.pillbtn{position:absolute; right:16px; bottom:14px; font:600 11px "Segoe UI"; color:var(--t2); background:var(--chip); border:1px solid var(--chipln); border-radius:8px; padding:5px 12px; cursor:pointer}
+.pillbtn:hover{border-color:var(--hiln); color:var(--t1)}
+.card.dangerc{min-height:172px; display:flex; flex-direction:column; border-color:#593636}
+.card.dangerc .ccap{flex:1}
+.card.dangerc .btn{margin-top:12px}
+
+/* ---------- mockup control panel (NOT part of the app) ---------- */
+.mockctl{
+  position:fixed; left:12px; bottom:62px; width:192px; z-index:20;
+  background:#1f1f1f; border:1px solid #2e2e2e; border-radius:10px; padding:10px 12px 12px;
+  box-shadow:0 6px 22px rgba(0,0,0,.5);
+}
+.mockctl .cap{font-size:9px; font-weight:600; letter-spacing:1.5px; color:#5f5f5f; margin-bottom:7px}
+.mockctl .grid{display:grid; grid-template-columns:1fr 1fr; gap:6px}
+.mockctl .pill{
+  font-size:10px; font-weight:600; letter-spacing:.3px; color:var(--t2);
+  background:var(--chip); border:1px solid #2f2f2f; border-radius:7px;
+  padding:4px 0; text-align:center; cursor:pointer; user-select:none; transition:all .14s;
+}
+.mockctl .pill:hover{border-color:var(--hiln); color:var(--t1)}
+.mockctl .pill.sel{background:rgba(76,194,255,.12); border-color:var(--acc); color:#ebf6ff}
+.mockctl .note{font-size:9px; color:#565656; margin-top:9px; line-height:1.45}
+
+/* ---------- narrowing overrides (end of sheet: these win) ---------- */
+@media (max-width:1099px){
+  .cols{grid-template-columns:1fr}
+  .jrow .ts{display:none}
+}
+@media (max-width:979px){
+  .kval{font-size:19px}
+  .kpis{grid-template-columns:1fr 1fr}
+  .grid{grid-template-columns:1fr}
+  .chips .chip:not(.updchip):nth-child(3){display:none} /* on narrow widths "Ready" yields first, in every state */
+}
+</style>
+</head>
+<body class="pg-st st-avail">
+
+<aside>
+  <div class="wm">EXStar <i>Hub</i></div>
+  <div class="wm-sub">MOD MANAGER</div>
+  <nav>
+    <div class="navrow" id="navIf">Interface <span class="cnt">6/6</span></div>
+    <div class="navrow">Scanner <span class="cnt">live</span></div>
+    <div class="navrow" id="navSt">Settings <span class="navdot"></span></div>
+  </nav>
+  <div class="foot">
+    <div class="hair"></div>
+    <span class="lamp"></span>
+    <span class="ver">manager v0.11.0</span>
+  </div>
+</aside>
+
+<header>
+  <div class="h1">EXStar <i>Hub</i></div>
+  <div class="hsub">MOD MANAGER</div>
+  <div class="chips">
+    <!-- the status chip: permanent. Checking / Up to date / the red
+         notice. A click re-runs the check, or opens the releases page
+         while a notice is up. The app stamp chip is gone entirely
+         (owner decision 2026-12-11) -->
+    <div class="chip led updchip"
+         title="re-runs the check; opens the releases page while an update is out">
+      <span class="dot"></span>
+      <span class="t t-check">Checking ...</span>
+      <span class="t t-none">Up to date - v0.11.0</span>
+      <span class="t t-avail">Update available - v0.12.0</span>
+    </div>
+    <div class="chip">6 / 6 active</div>
+    <div class="chip led"><span class="dot halo"></span><span>Ready</span></div>
+  </div>
+  <div class="hair"></div>
+</header>
+
+<main>
+<div class="pad">
+
+  <!-- ================= Interface page ================= -->
+  <div class="pg" id="pgIf">
+    <div class="kpis">
+      <div class="kpi">
+        <div class="klab">INTERFACE · ACTIVE</div>
+        <div class="kval">6<small> / 6</small></div>
+        <div class="kbar"><i></i></div>
+      </div>
+      <div class="kpi">
+        <div class="klab">APPLICATION</div>
+        <div class="kval" style="font-size:19px; padding-top:3px">2.1.0-14</div>
+        <div class="ksub"><span class="dot halo" style="width:6px;height:6px"></span><span>file stamp 3.1.49 · tested</span></div>
+      </div>
+      <div class="kpi shimmer">
+        <div class="klab">STATE</div>
+        <div class="kval" style="color:var(--ok)">Installed</div>
+        <div class="ksub"><span>restart EXStar Hub to apply changes</span></div>
+      </div>
+    </div>
+
+    <div class="seclab"><b>INTERFACE MODULES</b><i></i></div>
+
+    <div class="grid">
+      <div class="card on">
+        <div class="stripe"></div>
+        <div class="chead"><span class="ctitle">marker_quality</span><span class="vchip">1.1.8</span><span class="spacer"></span><span class="state">ON</span><div class="sw on"><i></i></div></div>
+        <div class="cdesc">the marker disc shows how well the scanner observed it; the blue outline says the marker is in view this frame.</div>
+        <div class="pcap">MARKER POSITIONING QUALITY</div>
+        <div class="pills"><span class="pill">Coarse</span><span class="pill">Medium</span><span class="pill sel">Fine</span><span class="pill">Ultra</span></div>
+      </div>
+      <div class="card on">
+        <div class="stripe"></div>
+        <div class="chead"><span class="ctitle">popup_dim</span><span class="vchip">1.2.8</span><span class="spacer"></span><span class="state">ON</span><div class="sw on"><i></i></div></div>
+        <div class="cdesc">grey veils behind popups become light translucent overlays; busy screens turn into frosted glass over the live page.</div>
+        <div class="srow"><span class="cap">DIM</span><span class="rail"><input type="range" min="0" max="100" value="60"></span><span class="val">60 %</span></div>
+      </div>
+      <div class="card on">
+        <div class="stripe"></div>
+        <div class="chead"><span class="ctitle">gpu_gate</span><span class="vchip">1.0.0</span><span class="spacer"></span><span class="state">ON</span><div class="sw on"><i></i></div></div>
+        <div class="cdesc">integrated GPUs pass the vendor startup check - one in-memory byte, INTEGRATED/OTHER reach the vendor's own device checks.</div>
+      </div>
+      <div class="card on">
+        <div class="stripe"></div>
+        <div class="chead"><span class="ctitle">selective_mesh</span><span class="vchip">1.9.0</span><span class="spacer"></span><span class="state">ON</span><div class="sw on"><i></i></div></div>
+        <div class="cdesc">hidden scans stay out of the common mesh - the eye icon in the project list is the only interface; state lives for the run.</div>
+      </div>
+      <div class="card on">
+        <div class="stripe"></div>
+        <div class="chead"><span class="ctitle">wallpaper</span><span class="vchip">1.0.0</span><span class="spacer"></span><span class="state">ON</span><div class="sw on"><i></i></div></div>
+        <div class="cdesc">custom application background; the vendor's embedded JPEG is replaced in process memory, stock wallpaper returns on Reset.</div>
+      </div>
+      <div class="card on">
+        <div class="stripe"></div>
+        <div class="chead"><span class="ctitle">multi_resolution</span><span class="vchip">0.3.0</span><span class="spacer"></span><span class="state">ON</span><div class="sw on"><i></i></div></div>
+        <div class="cdesc">per-scan resolution in one solution: the import gate and the settings-page lock lifted in memory, files untouched.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= Settings page ================= -->
+  <div class="pg" id="pgSet">
+  <div class="cols">
+
+    <div class="col">
+      <div class="card app">
+        <div class="chead2">Application folder</div>
+        <div class="ccap">Where EXStar Hub is installed. Everything the manager places is recorded in exstar_mods.state, so Restore stock removes exactly its own files.</div>
+        <div class="fieldrow">
+          <div class="well">C:\Program Files\Shining3d\EXStar Hub</div>
+          <button class="btn" style="height:40px; padding:0 16px">Browse</button>
+        </div>
+        <div class="infoline"><span class="dot halo" style="width:6px;height:6px"></span><span>detected 2.1.0-14 - build stamp 3.1.49</span></div>
+      </div>
+
+      <div class="card beh">
+        <div class="chead2">Manager behavior</div>
+        <div class="ccap">Preferences of the mod host and of this window.</div>
+        <div class="labrow"><b>Root journal</b><span class="spacer"></span><div class="sw on"><i></i></div></div>
+        <div class="micro" style="margin-top:6px">journal to C:\Users\LeX\AppData\Roaming\ExStar\journal.log</div>
+        <div class="srow2">
+          <span class="cap">UI zoom</span>
+          <span class="rail"><input type="range" min="50" max="200" value="100"></span>
+          <span class="val">1.0 x</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="col">
+      <div class="card about">
+        <div class="chead2">About</div>
+        <div class="ver">EXStar Mod Manager 0.11.0, pure Win32</div>
+        <div class="lic">vendor binaries are never patched - proxy + in-memory hooks only. Unofficial research project, MIT licensed.</div>
+
+        <!-- the red cover: first version's layout, red while an update
+             is out; with no update the card is exactly as shipped -->
+        <div class="updstrip">
+          <span class="dot halo err"></span>
+          <span class="txt">
+            <span class="t1">Update available - <b>v0.12.0</b></span>
+            <div class="t2">you run 0.11.0 - one file, no installer</div>
+          </span>
+          <button class="btn red">Get update</button>
+        </div>
+
+        <div class="ghrow">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+          <span>github.com/LeXcite/EXStarHUB_mods</span>
+        </div>
+      </div>
+
+      <div class="card diag">
+        <div class="chead2">Diagnostics</div>
+        <div class="ccap">What the mods write to mod.log, in one switch. Off by default; EXStar Hub picks the change up at its next start.</div>
+        <div class="labrow"><b>Support log</b><span class="spacer"></span><div class="sw"><i></i></div></div>
+        <div class="stline">mod.log is off - no entries yet</div>
+        <button class="pillbtn">Save report</button>
+      </div>
+
+      <div class="card dangerc">
+        <div class="chead2">Danger zone</div>
+        <div class="ccap">Removes all files placed by the manager and returns EXStar Hub to its original state. A foreign winmm.dll is never touched.</div>
+        <button class="btn wide dngr">Restore stock</button>
+      </div>
+    </div>
+
+  </div>
+  </div>
+
+</div>
+</main>
+
+<div class="journal">
+  <div class="jrow"><span class="ts">18:41:02</span><span class="dot" style="background:var(--acc)"></span><span class="acc">host: 6 modules armed - marker_quality, popup_dim, gpu_gate, selective_mesh, wallpaper, multi_resolution</span></div>
+  <div class="jrow"><span class="ts">18:40:57</span><span class="dot" style="background:var(--ok)"></span><span class="ok">multi_resolution installed</span></div>
+  <div class="jrow"><span class="ts">18:40:51</span><span class="dot" style="background:var(--ok)"></span><span class="ok">gpu_gate installed</span></div>
+  <div class="jrow"><span class="ts">18:22:14</span><span class="dot" style="background:var(--warn)"></span><span class="warn">EXStar Hub restarted - changes apply on next start</span></div>
+  <div class="jrow"><span class="ts">18:21:58</span><span class="dot" style="background:var(--ok)"></span><span class="ok">wallpaper re-placed</span></div>
+</div>
+
+<!-- mockup control - previews the page and the state; not part of the
+     app. The design itself is fixed: see the comment at the top. -->
+<div class="mockctl">
+  <div class="cap">PAGE</div>
+  <div class="grid">
+    <div class="pill" data-pg="if">Interface</div>
+    <div class="pill sel" data-pg="st">Settings</div>
+  </div>
+  <div class="cap" style="margin-top:9px">STATE</div>
+  <div class="grid">
+    <div class="pill sel" data-st="avail">Update out</div>
+    <div class="pill" data-st="none">No update</div>
+    <div class="pill" data-st="check">Checking</div>
+  </div>
+  <div class="note">chosen design: permanent status chip + red cover (cover only while an update is out). "No update" resolves the chip to "Up to date"; "Checking" shows "Checking ..."; offline fails silent.</div>
+</div>
+
+<script>
+var S = {pg:'st', st:'avail'};
+var pills = document.querySelectorAll('.mockctl .pill');
+var navIf = document.getElementById('navIf');
+var navSt = document.getElementById('navSt');
+function apply(){
+  document.body.className = 'pg-'+S.pg+' st-'+S.st;
+  pills.forEach(function(p){
+    for (var k in S)
+      if (p.dataset[k]) p.classList.toggle('sel', p.dataset[k] === S[k]);
+  });
+  navIf.classList.toggle('sel', S.pg === 'if');
+  navSt.classList.toggle('sel', S.pg === 'st');
+}
+pills.forEach(function(p){
+  p.addEventListener('click', function(){
+    for (var k in S)
+      if (p.dataset[k]) S[k] = p.dataset[k];
+    apply();
+  });
+});
+apply();
+</script>
+
+</body>
+</html>

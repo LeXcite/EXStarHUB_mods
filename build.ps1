@@ -86,7 +86,7 @@ $managerMods = @(
     @{ id = 'multi_resolution'; ini = 'modules\multi_resolution\multi_resolution.ini' }
 )
 
-$version = '0.10.0'   # product version; release exe is copied as ExStarModManager_<version>.exe
+$version = '0.11.0'   # product version; release exe is copied as ExStarModManager_<version>.exe
 
 function New-VersionRes($path, $desc, $origName) {
     $vq = ($version -split '\.').Trim()

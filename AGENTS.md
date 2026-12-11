@@ -30,6 +30,13 @@ version are not the working baseline and must not be treated as current.
    code written from scratch, measurements re-taken against this
    project's own targets. Research documents cite only the vendor
    binaries and this project's own evidence.
+5. **Reference repositories named in a session.** Any external
+   repository the owner points at during a conversation - as an example,
+   an orientation, or a "just look here" reference, private or public -
+   is read-only research material under rules 1-2: nothing from it enters
+   any file of this tree, and it is never named, linked, quoted, or
+   alluded to anywhere here, including in these rules (which stay
+   deliberately nameless).
 
 ## Data compatibility (strict, never revisit)
 

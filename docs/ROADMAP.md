@@ -26,6 +26,14 @@ Porting knowledge: a community patchset (not published, not included in git).
   module): MAJOR is bumped only on the owner's explicit decision and is
   `0` until the first proven release; MINOR = a new feature/capability;
   PATCH = a fix. Full rule in README § Versioning.
+- Release naming: every GitHub release is published under the product
+  name plus the version - `EXStarHUB_mods vX.Y.Z` - never bare digits.
+  The manager's update check reads that title (and a bare `vX.Y.Z`
+  tag), so the name is part of the contract: a release published in
+  any other form is invisible to the check.
+- Provenance: reference repositories pointed at during a session stay
+  read-only orientation - nothing from them and no mention of them ever
+  enters the tree (AGENTS.md § Provenance).
 
 The scanner-side rules follow the same logic and are stated with the device
 code: [scanner-fan-control.md](scanner-fan-control.md) §10.
@@ -161,6 +169,22 @@ One line per closed batch. Everything a rebuild needs is in the linked document.
   source warning-free at `/W4`.
   [per-scan-resolution.md](research/per-scan-resolution.md),
   [merge-common-mesh.md](research/merge-common-mesh.md).
+- **2026-12-11 · update notice** - the manager's only request to the
+  internet: one releases-API GET per app start on a background thread,
+  silent on any failure (offline, rate limit, malformed payload all
+  resolve to *Up to date*, and a failed check is never logged). It
+  reads the release name - the project's naming rule,
+  `EXStarHUB_mods vX.Y.Z`, or a bare `vX.Y.Z` tag. The
+  header status chip is permanent - *Checking ...*, then *Up to date -
+  v…* or *Update available - v…* - and clicking it re-runs the check
+  or, while a notice is up, opens the hard-coded releases page; a red
+  cover in *Settings > About* and a red dot on the *Settings* nav row
+  mark a notice the same way, the dot only marking where to look. A URL
+  from the response is never opened, nothing is downloaded or
+  installed. The app stamp chip left the header in the same pass
+  (owner decision: gone entirely).
+  Version moves to 0.11.0 (MINOR: a new user-facing capability). Design
+  authority kept in the repo: `update_notice_mockup.html`.
 
 ## Release gates
 
